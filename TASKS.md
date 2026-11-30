@@ -127,26 +127,27 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 6: SyncTeX Translation and Zathura Viewer Adapter
+## Slice 6: SyncTeX Translation and Zathura Viewer Adapter [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/synctex_viewer_spec.lua` passing).
 - **Suggested thinking level**: High (D-Bus CLI invocation, SyncTeX coordinate mapping, and clean adapter abstraction).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/synctex.lua`
-  - Modify `lua/nuxifier/viewer/init.lua`
-  - Modify `lua/nuxifier/viewer/zathura.lua`
-  - Modify `lua/nuxifier/init.lua` (wire `forward_sync()` and viewer auto-open on first successful build)
-  - Create `tests/synctex_viewer_spec.lua`
+  - [x] Modify `lua/nuxifier/synctex.lua`
+  - [x] Modify `lua/nuxifier/viewer/init.lua`
+  - [x] Modify `lua/nuxifier/viewer/zathura.lua`
+  - [x] Modify `lua/nuxifier/init.lua` (wire `forward_sync()` and viewer auto-open on first successful build)
+  - [x] Create `tests/synctex_viewer_spec.lua`
 - **Acceptance criteria**:
-  - `synctex.to_shadow_location` and `synctex.to_real_location` accurately map full-build shadowed files, unshadowed project files, and partial-build synthetic files with line offsets.
-  - `synctex.editor_command` generates a shell-safe `nvim --server <servername> --remote-lua ...` command string (and returns `nil` cleanly if no servername is active).
-  - `synctex.inverse_search` translates incoming shadow paths to real paths and moves the cursor in the matching buffer/window.
-  - `viewer.get` returns the configured adapter (`zathura`, or a no-op adapter for `none`) and supports custom backends via `viewer.register`.
-  - `viewer.zathura` detects `gdbus` / `dbus-send`, builds exact launch/D-Bus/`--synctex-forward` command vectors, and degrades gracefully when no display/D-Bus session is active (e.g., headless CI).
+  - [x] `synctex.to_shadow_location` and `synctex.to_real_location` accurately map full-build shadowed files, unshadowed project files, and partial-build synthetic files with line offsets.
+  - [x] `synctex.editor_command` generates a shell-safe `nvim --server <servername> --remote-lua ...` command string (and returns `nil` cleanly if no servername is active).
+  - [x] `synctex.inverse_search` translates incoming shadow paths to real paths and moves the cursor in the matching buffer/window.
+  - [x] `viewer.get` returns the configured adapter (`zathura`, or a no-op adapter for `none`) and supports custom backends via `viewer.register`.
+  - [x] `viewer.zathura` detects `gdbus` / `dbus-send`, builds exact launch/D-Bus/`--synctex-forward` command vectors, and degrades gracefully when no display/D-Bus session is active (e.g., headless CI).
 - **Required automated tests (`tests/synctex_viewer_spec.lua`)**:
-  - Round-trip path and line-offset translation tests for full shadowed, full unshadowed, and partial builds.
-  - `editor_command` quoting test with spaces in servername paths.
-  - `inverse_search` buffer navigation test in headless Neovim (verifying cursor jumps to the translated real file and line).
-  - Viewer registry test (custom adapter registration + `none` mode) and Zathura command-construction unit tests (with mocked `vim.system` runner so tests run cleanly without X11/Wayland).
+  - [x] Round-trip path and line-offset translation tests for full shadowed, full unshadowed, and partial builds.
+  - [x] `editor_command` quoting test with spaces in servername paths.
+  - [x] `inverse_search` buffer navigation test in headless Neovim (verifying cursor jumps to the translated real file and line).
+  - [x] Viewer registry test (custom adapter registration + `none` mode) and Zathura command-construction unit tests (with mocked `vim.system` runner so tests run cleanly without X11/Wayland).
 
 ---
 

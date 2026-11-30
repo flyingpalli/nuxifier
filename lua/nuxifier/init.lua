@@ -7,6 +7,10 @@ local parser = require("nuxifier.parser")
 local preamble = require("nuxifier.preamble")
 local root = require("nuxifier.root")
 local shadow = require("nuxifier.shadow")
+local synctex = require("nuxifier.synctex")
+local viewer = require("nuxifier.viewer")
+
+local orig_vim_system = vim.system
 
 ---@alias NuxifierState "idle" | "debouncing" | "dumping_preamble" | "compiling" | "error"
 
@@ -42,6 +46,17 @@ local project_partial = {}
 
 ---@type table<string, integer>
 local project_toggle_run_count = {}
+
+---@type table<string, boolean>
+local project_viewer_opened = {}
+
+---@type table<string, boolean>
+local project_viewer_opening = {}
+
+---@type table<string, integer>
+local project_last_handled_run = {}
+
+local reset_generation = 0
 
 ---Resolve whether partial compilation is enabled for a project (per-project override or config default).
 ---@param project_hash string | nil
@@ -174,6 +189,159 @@ local function sync_from_compiler()
   end
 end
 
+---Check whether a viewer launch is safe in the current Neovim session.
+---@param viewer_name string | nil
+---@param adapter NuxifierViewerAdapter | nil
+---@return boolean
+local function can_auto_open_viewer(viewer_name, adapter)
+  if not adapter then
+    return false
+  end
+  if #vim.api.nvim_list_uis() > 0 then
+    return true
+  end
+  if viewer.is_registered(viewer_name) then
+    return true
+  end
+  if vim.system ~= orig_vim_system then
+    return true
+  end
+  return false
+end
+
+---Build a workspace descriptor for SyncTeX coordinate mapping, discovering on-disk shadow files.
+---@param project NuxifierProject
+---@param cfg NuxifierConfig
+---@param build_meta NuxifierSyncMeta | nil
+---@param focus_file string | nil
+---@return NuxifierWorkspace | nil
+local function build_workspace_for_sync(project, cfg, build_meta, focus_file)
+  local base_dir = nil
+  if type(build_meta) == "table" then
+    if type(build_meta.live_pdf) == "string" and build_meta.live_pdf ~= "" then
+      local live_dir = vim.fs.dirname(normalize_abs(build_meta.live_pdf))
+      if vim.fs.basename(live_dir) == "live" then
+        base_dir = vim.fs.dirname(live_dir)
+      end
+    end
+    if not base_dir and type(build_meta.synthetic_file) == "string" and build_meta.synthetic_file ~= "" then
+      local src_dir = vim.fs.dirname(normalize_abs(build_meta.synthetic_file))
+      if vim.fs.basename(src_dir) == "src" then
+        base_dir = vim.fs.dirname(src_dir)
+      end
+    end
+  end
+
+  ---@type NuxifierWorkspace | nil
+  local ws = nil
+  if base_dir then
+    local norm_base = normalize_abs(base_dir)
+    ws = {
+      project_hash = project.project_hash,
+      root_dir = normalize_abs(project.root_dir),
+      base_dir = norm_base,
+      src_dir = normalize_abs(vim.fs.joinpath(norm_base, "src")),
+      build_dir = normalize_abs(vim.fs.joinpath(norm_base, "build")),
+      fmt_dir = normalize_abs(vim.fs.joinpath(norm_base, "fmt")),
+      live_dir = normalize_abs(vim.fs.joinpath(norm_base, "live")),
+      using_shm = vim.startswith(norm_base, "/dev/shm/"),
+      shadowed_files = {},
+    }
+  else
+    ws = shadow.ensure(project, cfg)
+  end
+
+  if ws and type(focus_file) == "string" and focus_file ~= "" then
+    local norm_focus = normalize_abs(focus_file)
+    local norm_root = normalize_abs(ws.root_dir)
+    local root_prefix = norm_root == "/" and "/" or (norm_root .. "/")
+    if vim.startswith(norm_focus, root_prefix) then
+      local rel = norm_focus:sub(#root_prefix + 1)
+      if rel ~= "" then
+        local shadow_candidate = normalize_abs(vim.fs.joinpath(ws.src_dir, rel))
+        local st = vim.uv.fs_stat(shadow_candidate)
+        if st and st.type == "file" then
+          ws.shadowed_files[norm_focus] = shadow_candidate
+        end
+      end
+    end
+  end
+
+  return ws
+end
+
+---Handle post-build SyncTeX registration and first-success viewer auto-open.
+---@param project NuxifierProject
+---@param snap table
+local function maybe_handle_build_completion(project, snap)
+  local res = snap.last_result
+  if type(res) ~= "table" or snap.has_active_run then
+    return
+  end
+
+  local hash = project.project_hash
+  local run_count = tonumber(snap.run_count) or 0
+  if run_count <= (project_last_handled_run[hash] or 0) then
+    return
+  end
+  project_last_handled_run[hash] = run_count
+
+  if not res.ok or not res.pdf_updated or type(res.live_pdf) ~= "string" or res.live_pdf == "" then
+    return
+  end
+
+  local cfg = config.get()
+  local build_meta = snap.last_sync_meta
+  local ws = build_workspace_for_sync(project, cfg, build_meta, nil)
+  if ws then
+    synctex.register_context(ws, build_meta)
+  end
+
+  if cfg.viewer.name == "none" then
+    return
+  end
+
+  local adapter = viewer.get(cfg.viewer.name)
+  if not adapter or not can_auto_open_viewer(cfg.viewer.name, adapter) then
+    return
+  end
+
+  if cfg.viewer.auto_open and not project_viewer_opened[hash] and not project_viewer_opening[hash] then
+    local gen = reset_generation
+    local live_pdf = res.live_pdf
+    ---@type NuxifierViewerOpenOpts
+    local open_opts = {
+      focus = cfg.viewer.focus_on_open,
+      editor_cmd = (cfg.synctex.enabled and cfg.synctex.inverse_search) and synctex.editor_command() or nil,
+    }
+    project_viewer_opening[hash] = true
+    adapter.is_running(live_pdf, function(running)
+      if gen ~= reset_generation then
+        return
+      end
+      project_viewer_opening[hash] = nil
+      if running then
+        project_viewer_opened[hash] = true
+        return
+      end
+      local opened = adapter.open(live_pdf, open_opts)
+      if opened then
+        project_viewer_opened[hash] = true
+      end
+    end)
+  end
+
+  if cfg.synctex.enabled and cfg.synctex.auto_forward_on_build then
+    local cur_buf = vim.api.nvim_get_current_buf()
+    if vim.api.nvim_buf_is_valid(cur_buf) then
+      local cur_name = vim.api.nvim_buf_get_name(cur_buf)
+      if cur_name ~= "" and is_path_under(project.root_dir, cur_name) then
+        M.forward_sync(cur_buf)
+      end
+    end
+  end
+end
+
 compiler.set_state_listener(function(project, snap)
   if not project or not snap then
     project_status = {}
@@ -182,9 +350,15 @@ compiler.set_state_listener(function(project, snap)
     project_log_path = {}
     project_partial = {}
     project_toggle_run_count = {}
+    project_viewer_opened = {}
+    project_viewer_opening = {}
+    project_last_handled_run = {}
+    reset_generation = reset_generation + 1
+    synctex.reset()
     return
   end
   apply_compiler_snapshot(project, snap)
+  maybe_handle_build_completion(project, snap)
 end)
 
 ---Resolve the tracked project_hash matching `bufnr`, if any.
@@ -412,9 +586,74 @@ end
 
 ---Perform SyncTeX forward search from the current cursor position.
 ---@param bufnr integer | nil
+---@return boolean ok
+---@return string | nil err
 function M.forward_sync(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: forward_sync() is not implemented yet (see TASKS.md Slice 6)", vim.log.levels.WARN)
+  local cfg = config.get()
+  if not cfg.synctex.enabled then
+    local msg = "SyncTeX is disabled in configuration"
+    vim.notify("nuxifier: " .. msg, vim.log.levels.WARN)
+    return false, msg
+  end
+
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+  if not vim.api.nvim_buf_is_valid(target_buf) then
+    local msg = "invalid buffer for forward sync"
+    vim.notify("nuxifier: " .. msg, vim.log.levels.WARN)
+    return false, msg
+  end
+
+  sync_from_compiler()
+  local project, err = root.detect(target_buf, cfg)
+  if not project then
+    local hash = resolve_tracked_hash(target_buf, explicit_buf, cfg)
+    if hash and project_meta[hash] then
+      project = project_meta[hash]
+    end
+  end
+
+  if not project then
+    local msg = tostring(err or "no LaTeX project found")
+    vim.notify("nuxifier: " .. msg, vim.log.levels.WARN)
+    return false, msg
+  end
+
+  local snap = compiler.get_state(project.project_hash)
+  local build_meta = snap and snap.last_sync_meta or nil
+  local buf_name = vim.api.nvim_buf_get_name(target_buf)
+  local ws = build_workspace_for_sync(project, cfg, build_meta, buf_name)
+  if not ws then
+    local msg = "failed to resolve shadow workspace"
+    vim.notify("nuxifier: " .. msg, vim.log.levels.WARN)
+    return false, msg
+  end
+
+  local line = 1
+  local col = 1
+  local cur_win = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_get_buf(cur_win) == target_buf then
+    local pos = vim.api.nvim_win_get_cursor(cur_win)
+    line = pos[1]
+    col = pos[2] + 1
+  else
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_buf(win) == target_buf then
+        local pos = vim.api.nvim_win_get_cursor(win)
+        line = pos[1]
+        col = pos[2] + 1
+        break
+      end
+    end
+  end
+
+  local ok, sync_err = synctex.forward_search(project, ws, target_buf, line, col, build_meta)
+  if not ok then
+    vim.notify("nuxifier: forward sync failed: " .. tostring(sync_err), vim.log.levels.WARN)
+    return false, sync_err
+  end
+
+  return true, nil
 end
 
 ---Check whether vim.ui.select is Neovim's built-in blocking inputlist implementation.
