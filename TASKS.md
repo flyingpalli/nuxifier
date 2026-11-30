@@ -81,26 +81,27 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 4: Async TeX Log Parser, Diagnostics, `:NuxifierLog`, and `:NuxifierOutline`
+## Slice 4: Async TeX Log Parser, Diagnostics, `:NuxifierLog`, and `:NuxifierOutline` [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/parser_spec.lua` passing).
 - **Suggested thinking level**: High (stateful TeX log grammar with file-stack tracking, async libuv file reading, and `vim.diagnostic` mapping).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/parser.lua`
-  - Modify `lua/nuxifier/compiler.lua` (invoke async log parsing on build completion)
-  - Modify `lua/nuxifier/init.lua` (wire `open_log()`, `outline()`, and status error/warning counts)
-  - Create `tests/parser_spec.lua`
+  - [x] Modify `lua/nuxifier/parser.lua`
+  - [x] Modify `lua/nuxifier/compiler.lua` (invoke async log parsing on build completion)
+  - [x] Modify `lua/nuxifier/init.lua` (wire `open_log()`, `outline()`, and status error/warning counts)
+  - [x] Create `tests/parser_spec.lua`
 - **Acceptance criteria**:
-  - `parser.parse_log_text` extracts `-file-line-error` entries as `ERROR`, LaTeX/package/class warnings as `WARN`, Biber/BibTeX errors and warnings, and optional overfull/underfull hbox messages gated by `diagnostics.show_hbox_warnings`.
-  - File paths inside `ws.src_dir` translate back to real paths under `ws.root_dir`, and partial line offsets translate back to real line numbers.
-  - `parser.parse_log_async` reads logs asynchronously via `vim.uv` without blocking the editor loop.
-  - `parser.publish_diagnostics` attaches diagnostics to loaded real buffers in the `nuxifier_diagnostics` namespace and clears stale diagnostics after a clean build.
-  - `parser.extract_outline` walks `main.tex` and local `\input` / `\include` subfiles to return ordered `\chapter`, `\section`, `\subsection`, `\subsubsection`, Beamer `frame`, and `\label` entries with real file paths and 1-indexed line numbers.
-  - `:NuxifierLog` and `:NuxifierOutline` work cleanly in both interactive and headless test environments.
+  - [x] `parser.parse_log_text` extracts `-file-line-error` entries as `ERROR`, LaTeX/package/class warnings as `WARN`, Biber/BibTeX errors and warnings, and optional overfull/underfull hbox messages gated by `diagnostics.show_hbox_warnings`.
+  - [x] File paths inside `ws.src_dir` translate back to real paths under `ws.root_dir`, and partial line offsets translate back to real line numbers.
+  - [x] `parser.parse_log_async` reads logs asynchronously via `vim.uv` without blocking the editor loop.
+  - [x] `parser.publish_diagnostics` attaches diagnostics to loaded real buffers in the `nuxifier_diagnostics` namespace and clears stale diagnostics after a clean build.
+  - [x] `parser.extract_outline` walks `main.tex` and local `\input` / `\include` subfiles to return ordered `\chapter`, `\section`, `\subsection`, `\subsubsection`, Beamer `frame`, and `\label` entries with real file paths and 1-indexed line numbers.
+  - [x] `:NuxifierLog` and `:NuxifierOutline` work cleanly in both interactive and headless test environments.
 - **Required automated tests (`tests/parser_spec.lua`)**:
-  - Unit tests on captured TeX and Biber log fixtures covering multi-file errors, wrapped lines, file-stack `( ... )` warnings, and hbox filtering.
-  - Shadow-path-to-real-path translation and `vim.diagnostic.get()` verification on a real buffer loaded from `sample_project`.
-  - Real failing compile -> diagnostic published -> fix error -> rebuild -> diagnostics cleared to 0.
-  - Outline extraction test on `sample_project/main.tex` verifying sections from both `main.tex` and `sections/analysis.tex`.
+  - [x] Unit tests on captured TeX and Biber log fixtures covering multi-file errors, wrapped lines, file-stack `( ... )` warnings, and hbox filtering.
+  - [x] Shadow-path-to-real-path translation and `vim.diagnostic.get()` verification on a real buffer loaded from `sample_project`.
+  - [x] Real failing compile -> diagnostic published -> fix error -> rebuild -> diagnostics cleared to 0.
+  - [x] Outline extraction test on `sample_project/main.tex` verifying sections from both `main.tex` and `sections/analysis.tex`.
 
 ---
 

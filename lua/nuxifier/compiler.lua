@@ -2,6 +2,7 @@
 ---See DESIGN.md (Single-Flight Job Queue, Atomic PDF Staging) and TASKS.md (Slice 2).
 
 local config = require("nuxifier.config")
+local parser = require("nuxifier.parser")
 local preamble = require("nuxifier.preamble")
 local shadow = require("nuxifier.shadow")
 
@@ -1013,6 +1014,10 @@ local function snapshot_entry(entry)
     preamble_poisoned = entry.preamble_poisoned == true,
     preamble_hash = entry.preamble_hash,
     preamble_dumps = entry.preamble_dumps,
+    errors = entry.errors or 0,
+    warnings = entry.warnings or 0,
+    last_diagnostics = vim.deepcopy(entry.last_diagnostics or {}),
+    last_log_path = entry.last_log_path,
   }
 end
 
@@ -1058,6 +1063,10 @@ local function ensure_entry(project)
       preamble_poisoned = false,
       preamble_hash = nil,
       preamble_dumps = 0,
+      errors = 0,
+      warnings = 0,
+      last_diagnostics = {},
+      last_log_path = nil,
       seq = 0,
     }
     states[project.project_hash] = entry
@@ -1330,15 +1339,15 @@ end
 
 local start_pending_run
 
----Complete an active run, update state, invoke callbacks, and start queued work if ready.
+---Complete an active run, parse diagnostics asynchronously, update state, invoke callbacks, and start queued work if ready.
 ---@param entry table
 ---@param run table
 ---@param outcome { ok: boolean, cancelled: boolean, exit_code: integer, pdf_updated: boolean }
 local function finish_run(entry, run, outcome)
-  if run.finished then
+  if run.finishing or run.finished then
     return
   end
-  run.finished = true
+  run.finishing = true
 
   if run.current_step then
     close_handle(run.current_step.grace_timer)
@@ -1353,57 +1362,151 @@ local function finish_run(entry, run, outcome)
   local live_synctex = (run.live_synctex and vim.uv.fs_stat(run.live_synctex) ~= nil) and run.live_synctex or nil
   local log_path = (run.log_path and vim.uv.fs_stat(run.log_path) ~= nil) and run.log_path or nil
 
-  local result = make_result(run.project, run.req, {
-    ok = outcome.ok,
-    used_fmt = run.used_fmt == true,
-    pdf_updated = outcome.pdf_updated,
-    live_pdf = live_pdf,
-    live_synctex = live_synctex,
-    log_path = log_path,
-    duration_ms = duration_ms,
-    exit_code = outcome.exit_code,
-    cancelled = outcome.cancelled,
-    line_offset = 0,
-    source_override = nil,
-  })
+  ---@param final_outcome { ok: boolean, cancelled: boolean, exit_code: integer, pdf_updated: boolean }
+  ---@param diag_items NuxifierDiagnosticItem[] | nil
+  ---@param diag_counts NuxifierDiagnosticCounts | nil
+  local function finalize(final_outcome, diag_items, diag_counts)
+    if run.finished then
+      return
+    end
+    run.finished = true
 
-  if entry.active_run == run then
-    entry.active_run = nil
-  end
+    local result = make_result(run.project, run.req, {
+      ok = final_outcome.ok,
+      used_fmt = run.used_fmt == true,
+      pdf_updated = final_outcome.pdf_updated,
+      live_pdf = live_pdf,
+      live_synctex = live_synctex,
+      log_path = log_path,
+      duration_ms = duration_ms,
+      exit_code = final_outcome.exit_code,
+      cancelled = final_outcome.cancelled,
+      line_offset = run.line_offset or 0,
+      source_override = run.source_override,
+    })
 
-  entry.last_result = result
-  if not outcome.cancelled then
-    entry.last_duration_ms = duration_ms
-  end
+    if entry.active_run == run then
+      entry.active_run = nil
+    end
 
-  if entry.pending_req then
-    if entry.timer then
-      entry.state = "debouncing"
+    entry.last_result = result
+    if log_path then
+      entry.last_log_path = log_path
+    end
+    if not final_outcome.cancelled then
+      entry.last_duration_ms = duration_ms
+      if diag_items ~= nil and diag_counts ~= nil then
+        entry.errors = diag_counts.errors or 0
+        entry.warnings = diag_counts.warnings or 0
+        entry.last_diagnostics = diag_items
+      end
+    end
+
+    if entry.pending_req then
+      if entry.timer then
+        entry.state = "debouncing"
+      else
+        entry.state = "compiling"
+      end
+    elseif final_outcome.cancelled or final_outcome.ok then
+      entry.state = "idle"
     else
-      entry.state = "compiling"
+      entry.state = "error"
     end
-  elseif outcome.cancelled or outcome.ok then
-    entry.state = "idle"
+
+    notify_state_change(entry)
+
+    local cb_err = nil
+    for _, cb in ipairs(run.callbacks) do
+      local ok_cb, err_cb = pcall(cb, result)
+      if not ok_cb and not cb_err then
+        cb_err = err_cb
+      end
+    end
+
+    if not entry.active_run and entry.pending_req and not entry.timer then
+      start_pending_run(entry)
+    end
+
+    if cb_err then
+      error(cb_err, 0)
+    end
+  end
+
+  if outcome.cancelled or run.cancelled or not run.ws then
+    finalize(outcome, nil, nil)
+    return
+  end
+
+  ---@type NuxifierSyncMeta
+  local build_meta = {
+    mode = run.req.mode,
+    live_pdf = live_pdf,
+    line_offset = run.line_offset or 0,
+    source_override = run.source_override,
+    synthetic_file = run.synthetic_file,
+  }
+
+  ---@param tex_items NuxifierDiagnosticItem[]
+  local function publish_and_finalize(tex_items)
+    if run.cancelled then
+      finalize({
+        ok = false,
+        cancelled = true,
+        exit_code = outcome.exit_code,
+        pdf_updated = outcome.pdf_updated,
+      }, nil, nil)
+      return
+    end
+
+    ---@type NuxifierDiagnosticItem[]
+    local all_items = {}
+    local seen = {}
+    local function append_item(item)
+      if type(item) ~= "table" then
+        return
+      end
+      if type(item.file) ~= "string" or item.file == "" then
+        item.file = run.project.main_tex
+      end
+      local key = string.format(
+        "%s|%d|%d|%s|%s",
+        item.file,
+        item.lnum or 0,
+        item.severity or 0,
+        item.source or "nuxifier",
+        item.message or ""
+      )
+      if not seen[key] then
+        seen[key] = true
+        table.insert(all_items, item)
+      end
+    end
+
+    for _, item in ipairs(tex_items or {}) do
+      append_item(item)
+    end
+
+    if type(run.bib_outputs) == "table" and #run.bib_outputs > 0 then
+      local combined_bib = table.concat(run.bib_outputs, "\n")
+      local bib_items = parser.parse_log_text(combined_bib, run.ws, build_meta, run.cfg)
+      for _, item in ipairs(bib_items) do
+        append_item(item)
+      end
+    end
+
+    local counts = parser.publish_diagnostics(all_items, run.project.root_dir)
+    finalize(outcome, all_items, counts)
+  end
+
+  if log_path then
+    parser.parse_log_async(log_path, run.ws, build_meta, run.cfg, function(tex_items)
+      publish_and_finalize(tex_items or {})
+    end)
   else
-    entry.state = "error"
-  end
-
-  notify_state_change(entry)
-
-  local cb_err = nil
-  for _, cb in ipairs(run.callbacks) do
-    local ok_cb, err_cb = pcall(cb, result)
-    if not ok_cb and not cb_err then
-      cb_err = err_cb
-    end
-  end
-
-  if not entry.active_run and entry.pending_req and not entry.timer then
-    start_pending_run(entry)
-  end
-
-  if cb_err then
-    error(cb_err, 0)
+    vim.schedule(function()
+      publish_and_finalize({})
+    end)
   end
 end
 
@@ -1424,6 +1527,7 @@ local function start_run(entry, req, callbacks)
     cfg = cfg,
     callbacks = callbacks,
     cancelled = false,
+    finishing = false,
     finished = false,
     t0 = vim.uv.hrtime(),
     current_step = nil,
@@ -1438,6 +1542,7 @@ local function start_run(entry, req, callbacks)
     root_pdf = nil,
     reruns_done = 0,
     bib_runs_done = 0,
+    bib_outputs = {},
     last_exit_code = 0,
     used_fmt = false,
     fmt_path = nil,
@@ -1448,6 +1553,9 @@ local function start_run(entry, req, callbacks)
     orig_main_was_shadowed = false,
     main_relpath = nil,
     padded_main_written = false,
+    line_offset = 0,
+    source_override = nil,
+    synthetic_file = nil,
   }
 
   entry.active_run = run
@@ -1638,6 +1746,7 @@ local function start_run(entry, req, callbacks)
         run.fmt_fallback_tried = true
         run.reruns_done = 0
         run.bib_runs_done = 0
+        run.bib_outputs = {}
         entry.preamble_cached = false
         notify_state_change(entry)
         run_engine_pass()
@@ -1729,6 +1838,11 @@ local function start_run(entry, req, callbacks)
             pdf_updated = false,
           })
           return
+        end
+
+        local bib_text = table.concat({ bib_res.stdout or "", bib_res.stderr or "" }, "\n")
+        if vim.trim(bib_text) ~= "" then
+          table.insert(run.bib_outputs, bib_text)
         end
 
         local bib_ok = (bib_tool == "biber" and bib_res.code == 0)
@@ -2139,6 +2253,7 @@ function M.reset()
   M.cancel_all()
   states = {}
   preamble.reset()
+  parser.clear_diagnostics()
   if type(state_listener) == "function" then
     pcall(state_listener, nil, nil)
   end

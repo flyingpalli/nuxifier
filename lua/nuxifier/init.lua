@@ -3,6 +3,7 @@
 
 local compiler = require("nuxifier.compiler")
 local config = require("nuxifier.config")
+local parser = require("nuxifier.parser")
 local preamble = require("nuxifier.preamble")
 local root = require("nuxifier.root")
 local shadow = require("nuxifier.shadow")
@@ -29,6 +30,12 @@ local project_status = {}
 
 ---@type table<string, NuxifierProject>
 local project_meta = {}
+
+---@type table<string, NuxifierDiagnosticItem[]>
+local project_diagnostics = {}
+
+---@type table<string, string>
+local project_log_path = {}
 
 ---Normalize a path to a clean absolute path.
 ---@param path string
@@ -107,6 +114,19 @@ local function apply_compiler_snapshot(project, snap)
   if snap.preamble_poisoned ~= nil then
     st.preamble_poisoned = snap.preamble_poisoned == true
   end
+  if snap.errors ~= nil then
+    st.errors = snap.errors
+  end
+  if snap.warnings ~= nil then
+    st.warnings = snap.warnings
+  end
+  if type(snap.last_diagnostics) == "table" then
+    project_diagnostics[project.project_hash] = vim.deepcopy(snap.last_diagnostics)
+  end
+  local log_p = snap.last_log_path or (snap.last_result and snap.last_result.log_path)
+  if type(log_p) == "string" and log_p ~= "" then
+    project_log_path[project.project_hash] = log_p
+  end
   st.last_duration_ms = snap.last_duration_ms
   st.partial_enabled = cfg.partial.enabled
 end
@@ -124,6 +144,8 @@ compiler.set_state_listener(function(project, snap)
   if not project or not snap then
     project_status = {}
     project_meta = {}
+    project_diagnostics = {}
+    project_log_path = {}
     return
   end
   apply_compiler_snapshot(project, snap)
@@ -320,18 +342,303 @@ function M.forward_sync(bufnr)
   vim.notify("nuxifier: forward_sync() is not implemented yet (see TASKS.md Slice 6)", vim.log.levels.WARN)
 end
 
+---Check whether vim.ui.select is Neovim's built-in blocking inputlist implementation.
+---@return boolean
+local function is_default_ui_select()
+  if type(vim.ui) ~= "table" or type(vim.ui.select) ~= "function" then
+    return true
+  end
+  local info = debug.getinfo(vim.ui.select, "S")
+  local src = info and info.source or ""
+  return src:match("vim[/\\]ui%.lua$") ~= nil
+end
+
+---Jump the current or matching window to `file` at 1-indexed `lnum`.
+---@param file string
+---@param lnum integer
+local function jump_to_location(file, lnum)
+  local target_path = normalize_abs(file)
+  local target_win = nil
+
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name ~= "" and normalize_abs(name) == target_path then
+      target_win = win
+      break
+    end
+  end
+
+  if target_win then
+    vim.api.nvim_set_current_win(target_win)
+  else
+    vim.cmd.edit(vim.fn.fnameescape(target_path))
+  end
+
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local line_count = math.max(1, vim.api.nvim_buf_line_count(cur_buf))
+  local clamped_lnum = math.min(math.max(1, tonumber(lnum) or 1), line_count)
+  pcall(vim.api.nvim_win_set_cursor, 0, { clamped_lnum, 0 })
+  if #vim.api.nvim_list_uis() > 0 then
+    pcall(vim.cmd, "normal! zz")
+  end
+end
+
+---Read a file asynchronously via vim.uv and populate a scratch buffer on completion.
+---@param path string
+---@param bufnr integer
+local function load_file_into_scratch_buf_async(path, bufnr)
+  vim.uv.fs_open(path, "r", 438, function(open_err, fd)
+    if open_err or not fd then
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(bufnr) then
+          vim.bo[bufnr].modifiable = true
+          vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "Failed to read log: " .. tostring(open_err) })
+          vim.bo[bufnr].modifiable = false
+        end
+      end)
+      return
+    end
+
+    vim.uv.fs_fstat(fd, function(stat_err, stat)
+      if stat_err or not stat or stat.type ~= "file" then
+        vim.uv.fs_close(fd, function()
+          vim.schedule(function()
+            if vim.api.nvim_buf_is_valid(bufnr) then
+              vim.bo[bufnr].modifiable = true
+              vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "Log path is not a regular file: " .. path })
+              vim.bo[bufnr].modifiable = false
+            end
+          end)
+        end)
+        return
+      end
+
+      local chunks = {}
+      local offset = 0
+      local total = stat.size
+
+      local function finish_read()
+        vim.uv.fs_close(fd, function()
+          local content = table.concat(chunks)
+          vim.schedule(function()
+            if not vim.api.nvim_buf_is_valid(bufnr) then
+              return
+            end
+            local lines = content == "" and { "(empty log)" }
+              or vim.split(content:gsub("\r\n", "\n"):gsub("\n$", ""), "\n", { plain = true })
+            vim.bo[bufnr].modifiable = true
+            vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+            vim.bo[bufnr].modifiable = false
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+              if vim.api.nvim_win_get_buf(win) == bufnr then
+                pcall(vim.api.nvim_win_set_cursor, win, { #lines, 0 })
+              end
+            end
+          end)
+        end)
+      end
+
+      local function read_next()
+        local to_read = math.min(65536, total - offset)
+        if to_read <= 0 then
+          finish_read()
+          return
+        end
+        vim.uv.fs_read(fd, to_read, offset, function(read_err, chunk)
+          if read_err or not chunk or #chunk == 0 then
+            finish_read()
+            return
+          end
+          table.insert(chunks, chunk)
+          offset = offset + #chunk
+          read_next()
+        end)
+      end
+
+      read_next()
+    end)
+  end)
+end
+
 ---Open the document outline picker for sections, frames, and labels.
 ---@param bufnr integer | nil
+---@return NuxifierOutlineItem[]
 function M.outline(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: outline() is not implemented yet (see TASKS.md Slice 4)", vim.log.levels.WARN)
+  local cfg = config.get()
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+
+  local project, err = root.detect(target_buf, cfg)
+  if not project then
+    local hash = resolve_tracked_hash(target_buf, explicit_buf, cfg)
+    if hash and project_meta[hash] then
+      project = project_meta[hash]
+    end
+  end
+
+  if not project then
+    vim.notify("nuxifier: " .. tostring(err or "no LaTeX project found"), vim.log.levels.ERROR)
+    return {}
+  end
+
+  local items = parser.extract_outline(project)
+  if #items == 0 then
+    vim.notify("nuxifier: no outline entries found", vim.log.levels.INFO)
+    return {}
+  end
+
+  local norm_root = normalize_abs(project.root_dir)
+  local root_prefix = norm_root == "/" and "/" or (norm_root .. "/")
+
+  ---@param item NuxifierOutlineItem
+  ---@return string
+  local function format_item(item)
+    local rel = item.file
+    if vim.startswith(rel, root_prefix) then
+      rel = rel:sub(#root_prefix + 1)
+    end
+    return string.format("[%s] %s (%s:%d)", item.kind, item.text, rel, item.lnum)
+  end
+
+  if #vim.api.nvim_list_uis() > 0 or not is_default_ui_select() then
+    vim.ui.select(items, {
+      prompt = "Nuxifier Outline:",
+      format_item = format_item,
+    }, function(choice)
+      if choice then
+        jump_to_location(choice.file, choice.lnum)
+      end
+    end)
+  else
+    local qf_items = {}
+    for _, item in ipairs(items) do
+      table.insert(qf_items, {
+        filename = item.file,
+        lnum = item.lnum,
+        col = 1,
+        text = string.format("[%s] %s", item.kind, item.text),
+      })
+    end
+    vim.fn.setqflist({}, "r", { title = "Nuxifier Outline", items = qf_items })
+    pcall(vim.cmd, "copen")
+  end
+
+  return items
 end
 
 ---Open the latest TeX build log and parsed diagnostics.
 ---@param bufnr integer | nil
+---@return { kind: "quickfix" | "log_buffer" | "empty", items: NuxifierDiagnosticItem[], qf_items: table[], log_path: string | nil, bufnr: integer | nil } | nil
 function M.open_log(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: open_log() is not implemented yet (see TASKS.md Slice 4)", vim.log.levels.WARN)
+  local cfg = config.get()
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+
+  sync_from_compiler()
+  local hash = resolve_tracked_hash(target_buf, explicit_buf, cfg)
+  local project = hash and project_meta[hash] or nil
+  local err = nil
+  if not project then
+    project, err = root.detect(target_buf, cfg)
+  end
+
+  if not project then
+    vim.notify("nuxifier: " .. tostring(err or "no LaTeX project found"), vim.log.levels.WARN)
+    return nil
+  end
+
+  local proj_hash = project.project_hash
+  local snap = compiler.get_state(proj_hash)
+  if snap and snap.project then
+    apply_compiler_snapshot(snap.project, snap)
+  end
+
+  local items = vim.deepcopy(project_diagnostics[proj_hash] or {})
+  local log_path = project_log_path[proj_hash]
+  if not log_path then
+    local base_root = shadow.resolve_base_dir(cfg)
+    local candidate = vim.fs.joinpath(base_root, proj_hash, "build", project.jobname .. ".log")
+    local st = vim.uv.fs_stat(candidate)
+    if st and st.type == "file" then
+      log_path = candidate
+    end
+  end
+
+  local ordered = {}
+  for idx, item in ipairs(items) do
+    table.insert(ordered, { idx = idx, item = item })
+  end
+  table.sort(ordered, function(a, b)
+    local sa = a.item.severity or vim.diagnostic.severity.INFO
+    local sb = b.item.severity or vim.diagnostic.severity.INFO
+    if sa ~= sb then
+      return sa < sb
+    end
+    return a.idx < b.idx
+  end)
+
+  local qf_items = {}
+  for _, entry in ipairs(ordered) do
+    local item = entry.item
+    local qtype = "I"
+    if item.severity == vim.diagnostic.severity.ERROR then
+      qtype = "E"
+    elseif item.severity == vim.diagnostic.severity.WARN then
+      qtype = "W"
+    end
+    table.insert(qf_items, {
+      filename = item.file,
+      lnum = math.max(1, (item.lnum or 0) + 1),
+      col = math.max(1, (item.col or 0) + 1),
+      type = qtype,
+      text = string.format("[%s] %s", item.source or "nuxifier", item.message or ""),
+    })
+  end
+
+  vim.fn.setqflist({}, "r", { title = "Nuxifier Log", items = qf_items })
+
+  if #qf_items > 0 then
+    pcall(vim.cmd, "copen")
+    return {
+      kind = "quickfix",
+      items = items,
+      qf_items = qf_items,
+      log_path = log_path,
+      bufnr = nil,
+    }
+  end
+
+  if log_path and vim.uv.fs_stat(log_path) ~= nil then
+    local log_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[log_buf].buftype = "nofile"
+    vim.bo[log_buf].bufhidden = "wipe"
+    vim.bo[log_buf].swapfile = false
+    vim.bo[log_buf].filetype = "nuxifierlog"
+    vim.api.nvim_buf_set_lines(log_buf, 0, -1, false, { "Loading " .. log_path .. "..." })
+    vim.bo[log_buf].modifiable = false
+
+    vim.cmd("botright split")
+    vim.api.nvim_win_set_buf(0, log_buf)
+    load_file_into_scratch_buf_async(log_path, log_buf)
+
+    return {
+      kind = "log_buffer",
+      items = items,
+      qf_items = qf_items,
+      log_path = log_path,
+      bufnr = log_buf,
+    }
+  end
+
+  vim.notify("nuxifier: no build diagnostics or log file available yet", vim.log.levels.INFO)
+  return {
+    kind = "empty",
+    items = items,
+    qf_items = qf_items,
+    log_path = nil,
+    bufnr = nil,
+  }
 end
 
 return M
