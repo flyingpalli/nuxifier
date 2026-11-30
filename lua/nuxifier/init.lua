@@ -3,7 +3,9 @@
 
 local compiler = require("nuxifier.compiler")
 local config = require("nuxifier.config")
+local preamble = require("nuxifier.preamble")
 local root = require("nuxifier.root")
+local shadow = require("nuxifier.shadow")
 
 ---@alias NuxifierState "idle" | "debouncing" | "dumping_preamble" | "compiling" | "error"
 
@@ -99,6 +101,12 @@ local function apply_compiler_snapshot(project, snap)
   st.mode = snap.mode or st.mode
   st.engine = snap.engine or project.engine
   st.root = snap.root or project.root_dir
+  if snap.preamble_cached ~= nil then
+    st.preamble_cached = snap.preamble_cached == true
+  end
+  if snap.preamble_poisoned ~= nil then
+    st.preamble_poisoned = snap.preamble_poisoned == true
+  end
   st.last_duration_ms = snap.last_duration_ms
   st.partial_enabled = cfg.partial.enabled
 end
@@ -260,9 +268,42 @@ end
 
 ---Clear any cached/poisoned preamble state and rebuild the .fmt file.
 ---@param bufnr integer | nil
-function M.rebuild_preamble(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: rebuild_preamble() is not implemented yet (see TASKS.md Slice 3)", vim.log.levels.WARN)
+---@param on_done (fun(result: NuxifierBuildResult)) | nil
+---@return boolean started
+---@return string | nil err
+function M.rebuild_preamble(bufnr, on_done)
+  local target_buf = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  local cfg = config.get()
+  local project, err = root.detect(target_buf, cfg)
+  if not project then
+    vim.notify("nuxifier: " .. tostring(err), vim.log.levels.ERROR)
+    return false, err
+  end
+
+  local st = ensure_project_status(project, cfg)
+  preamble.clear_poison(project.project_hash)
+  st.preamble_cached = false
+  st.preamble_poisoned = false
+
+  local qstate = compiler.get_state(project.project_hash)
+  if not qstate or not qstate.has_active_run then
+    local ws = shadow.ensure(project, cfg)
+    if ws then
+      preamble.clear_cache(ws)
+    end
+  end
+
+  ---@type NuxifierBuildRequest
+  local req = {
+    mode = "full",
+    rebuild_preamble = true,
+    sync_to_root = cfg.compiler.sync_pdf_to_root,
+    bufnr = target_buf,
+    trigger = "manual",
+  }
+
+  compiler.run_now(project, req, on_done)
+  return true, nil
 end
 
 ---Toggle partial-document fast compilation for the current project.

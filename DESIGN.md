@@ -107,11 +107,11 @@ Strategy in `preamble.mode = "auto"` (default):
 2. Explicit marker: if the user writes `preamble.marker` (default `% !nuxifier-endofdump`) before `\begin{document}`, set `split_line` to the line immediately after the marker. This lets users opt into dumping `tikz` or `biblatex` when their document does not use features that break `\dump`.
 3. Automatic prefix split: scan lines before `\begin{document}` in order without reordering packages (reordering breaks package load invariants). Place `split_line` immediately before the first line referencing any package in `preamble.unsafe_packages` or `\addbibresource` / `\bibliography`.
 4. Minimum gain check: if fewer than `preamble.min_safe_lines` non-comment lines precede `split_line`, skip dumping.
-5. Dump command: write `dumped_lines` followed by `\dump` into `fmt/<hash>/dump_preamble.tex`, then run asynchronously:
+5. Dump command: write `dumped_lines` followed by `\dump` into a staging subdirectory under `fmt/<hash>/` and run asynchronously:
    ```text
-   pdftex -ini -interaction=nonstopmode -jobname=<jobname> "&pdflatex" dump_preamble.tex
+   pdftex -ini -interaction=nonstopmode -halt-on-error -jobname=<jobname> "&pdflatex" dump_preamble.tex
    ```
-   with shadow `TEXINPUTS` set.
+   with shadow `TEXINPUTS` set. Passing `-halt-on-error` and atomically renaming `<jobname>.fmt` into `fmt/<hash>/<jobname>.fmt` only on exit code `0` prevents failed `initex` runs (which can still emit a broken `.fmt` under `-interaction=nonstopmode` alone) or cancelled dumps from leaving a poisoned cache file behind.
 6. Line-number preservation: `preamble.build_shadow_main` writes `src/<main_relpath>` with lines `1 .. split_line - 1` replaced by `%` comment lines, keeping lines `split_line .. N` untouched. Every line in the tail preamble and document body retains its exact 1-to-1 line number for SyncTeX and TeX log diagnostics.
 7. Optional `mylatexformat` mode: when `preamble.mode = "mylatexformat"` and `kpsewhich mylatexformat.ltx` succeeds, dump using `pdftex -ini -jobname=<jobname> "&pdflatex" mylatexformat.ltx <shadow_main>`. The native prefix-split wrapper remains default because it needs no external TeX macro package, preserves exact line numbers, and isolates hazardous packages cleanly.
 

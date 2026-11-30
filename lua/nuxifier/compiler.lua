@@ -2,6 +2,7 @@
 ---See DESIGN.md (Single-Flight Job Queue, Atomic PDF Staging) and TASKS.md (Slice 2).
 
 local config = require("nuxifier.config")
+local preamble = require("nuxifier.preamble")
 local shadow = require("nuxifier.shadow")
 
 ---@class NuxifierBuildRequest
@@ -90,6 +91,61 @@ local function normalize_abs(path)
     abs = vim.fn.fnamemodify(abs, ":p")
   end
   return vim.fs.normalize(abs)
+end
+
+---Return the relative path of `child` inside `parent`, or nil if `child` is not strictly under `parent`.
+---@param parent string
+---@param child string
+---@return string | nil
+local function relative_under(parent, child)
+  local norm_parent = normalize_abs(parent)
+  local norm_child = normalize_abs(child)
+  local prefix = norm_parent == "/" and "/" or (norm_parent .. "/")
+  if not vim.startswith(norm_child, prefix) then
+    return nil
+  end
+  local rel = norm_child:sub(#prefix + 1)
+  if rel == "" then
+    return nil
+  end
+  return rel
+end
+
+---Split file content into buffer-equivalent lines (stripping one trailing newline and CRs).
+---@param text string
+---@return string[]
+local function split_tex_lines(text)
+  if text == "" then
+    return {}
+  end
+  local stripped = text:gsub("\n$", "")
+  local lines = vim.split(stripped, "\n", { plain = true })
+  for idx, line in ipairs(lines) do
+    if line:sub(-1) == "\r" then
+      lines[idx] = line:sub(1, -2)
+    end
+  end
+  return lines
+end
+
+---Check whether TeX subprocess output indicates a corrupted or incompatible `.fmt` load failure.
+---@param step_res table
+---@return boolean
+local function is_format_load_error(step_res)
+  local combined = ((step_res.stdout or "") .. "\n" .. (step_res.stderr or "")):lower()
+  if combined:find("fatal format file error", 1, true) then
+    return true
+  end
+  if combined:find("i'm stymied", 1, true) then
+    return true
+  end
+  if combined:find("can't read the format file", 1, true) then
+    return true
+  end
+  if combined:find("format file", 1, true) and combined:find("doesn't match", 1, true) then
+    return true
+  end
+  return false
 end
 
 ---Create a directory and any missing ancestors using vim.uv.
@@ -953,6 +1009,10 @@ local function snapshot_entry(entry)
     bib_invocations = entry.bib_invocations,
     bib_tool = entry.bib_tool_used,
     bib_hash = entry.bib_hash,
+    preamble_cached = entry.preamble_cached == true,
+    preamble_poisoned = entry.preamble_poisoned == true,
+    preamble_hash = entry.preamble_hash,
+    preamble_dumps = entry.preamble_dumps,
   }
 end
 
@@ -994,6 +1054,10 @@ local function ensure_entry(project)
       run_count = 0,
       engine_invocations = 0,
       bib_invocations = 0,
+      preamble_cached = false,
+      preamble_poisoned = false,
+      preamble_hash = nil,
+      preamble_dumps = 0,
       seq = 0,
     }
     states[project.project_hash] = entry
@@ -1202,6 +1266,9 @@ end
 ---@return string[]
 local function build_engine_cmd(run)
   local cmd = { run.project.engine }
+  if run.used_fmt and type(run.fmt_path) == "string" and run.fmt_path ~= "" then
+    table.insert(cmd, "-fmt=" .. run.fmt_path)
+  end
   local has_shell_escape = false
   for _, arg in ipairs(run.cfg.compiler.extra_args or {}) do
     if arg == "-shell-escape" or arg == "--shell-escape" then
@@ -1216,6 +1283,49 @@ local function build_engine_cmd(run)
   table.insert(cmd, "-output-directory=" .. run.ws.build_dir)
   table.insert(cmd, run.tex_input)
   return cmd
+end
+
+---Restore unpadded main.tex input when falling back from `-fmt` to plain `pdflatex`.
+---@param run table
+local function restore_plain_main_input(run)
+  if not run.padded_main_written then
+    return
+  end
+  run.padded_main_written = false
+  local main_norm = normalize_abs(run.project.main_tex)
+  if run.orig_main_was_shadowed and run.orig_main_lines and run.main_relpath then
+    local restored_path = shadow.write_entrypoint(run.ws, run.main_relpath, run.orig_main_lines)
+    if restored_path then
+      run.ws.shadowed_files[main_norm] = restored_path
+      run.tex_input = restored_path
+      return
+    end
+  end
+
+  local synthetic_path = run.ws.shadowed_files[main_norm]
+  if synthetic_path and vim.uv.fs_stat(synthetic_path) ~= nil then
+    pcall(vim.uv.fs_unlink, synthetic_path)
+  end
+  run.ws.shadowed_files[main_norm] = nil
+  run.tex_input = run.project.main_tex
+end
+
+---Determine whether a failed `-fmt` engine pass should retry once with plain `pdflatex`.
+---@param run table
+---@param step_res table
+---@return boolean
+local function should_retry_without_fmt(run, step_res)
+  if not run.used_fmt or run.fmt_fallback_tried then
+    return false
+  end
+  if is_format_load_error(step_res) then
+    return true
+  end
+  local plan = run.preamble_plan
+  if not plan or not plan.hash or not run.fmt_path then
+    return true
+  end
+  return not preamble.is_verified(run.project.project_hash, plan.hash, run.fmt_path)
 end
 
 local start_pending_run
@@ -1245,7 +1355,7 @@ local function finish_run(entry, run, outcome)
 
   local result = make_result(run.project, run.req, {
     ok = outcome.ok,
-    used_fmt = false,
+    used_fmt = run.used_fmt == true,
     pdf_updated = outcome.pdf_updated,
     live_pdf = live_pdf,
     live_synctex = live_synctex,
@@ -1329,6 +1439,15 @@ local function start_run(entry, req, callbacks)
     reruns_done = 0,
     bib_runs_done = 0,
     last_exit_code = 0,
+    used_fmt = false,
+    fmt_path = nil,
+    preamble_plan = nil,
+    fmt_fallback_tried = false,
+    fmt_fallback_poisoned = false,
+    orig_main_lines = nil,
+    orig_main_was_shadowed = false,
+    main_relpath = nil,
+    padded_main_written = false,
   }
 
   entry.active_run = run
@@ -1371,7 +1490,21 @@ local function start_run(entry, req, callbacks)
   entry.ws = ws
   run.ws = ws
   run.env = shadow.build_env(ws)
-  run.tex_input = ws.shadowed_files[project.main_tex] or project.main_tex
+
+  if req.rebuild_preamble then
+    preamble.clear_poison(project.project_hash)
+    preamble.clear_cache(ws)
+    entry.preamble_cached = false
+    entry.preamble_poisoned = false
+    entry.preamble_hash = nil
+    notify_state_change(entry)
+  end
+
+  local main_norm = normalize_abs(project.main_tex)
+  local orig_shadow = ws.shadowed_files[main_norm]
+  run.orig_main_was_shadowed = orig_shadow ~= nil
+  run.main_relpath = relative_under(ws.root_dir, main_norm) or vim.fs.basename(main_norm)
+  run.tex_input = orig_shadow or project.main_tex
   run.build_pdf = vim.fs.joinpath(ws.build_dir, run.jobname .. ".pdf")
   run.live_pdf = vim.fs.joinpath(ws.live_dir, run.jobname .. ".pdf")
   run.live_synctex = vim.fs.joinpath(ws.live_dir, run.jobname .. ".synctex.gz")
@@ -1414,6 +1547,12 @@ local function start_run(entry, req, callbacks)
 
       if req.mode == "full" then
         entry.has_completed_full_build = true
+      end
+
+      if run.used_fmt and run.preamble_plan and run.preamble_plan.hash and run.fmt_path then
+        preamble.mark_verified(project.project_hash, run.preamble_plan.hash, run.fmt_path)
+        entry.preamble_cached = true
+        entry.preamble_poisoned = false
       end
 
       finish_run(entry, run, {
@@ -1486,6 +1625,25 @@ local function start_run(entry, req, callbacks)
 
     run.last_exit_code = step_res.code
     if step_res.code ~= 0 then
+      if should_retry_without_fmt(run, step_res) then
+        local plan = run.preamble_plan
+        if is_format_load_error(step_res) and plan and plan.hash then
+          preamble.mark_poisoned(project.project_hash, plan.hash, "corrupted or incompatible .fmt file")
+          run.fmt_fallback_poisoned = true
+          entry.preamble_poisoned = true
+        end
+        restore_plain_main_input(run)
+        run.used_fmt = false
+        run.fmt_path = nil
+        run.fmt_fallback_tried = true
+        run.reruns_done = 0
+        run.bib_runs_done = 0
+        entry.preamble_cached = false
+        notify_state_change(entry)
+        run_engine_pass()
+        return
+      end
+
       finish_run(entry, run, {
         ok = false,
         cancelled = false,
@@ -1493,6 +1651,19 @@ local function start_run(entry, req, callbacks)
         pdf_updated = false,
       })
       return
+    end
+
+    if run.fmt_fallback_tried and not run.fmt_fallback_poisoned and run.preamble_plan and run.preamble_plan.hash then
+      run.fmt_fallback_poisoned = true
+      preamble.mark_poisoned(
+        project.project_hash,
+        run.preamble_plan.hash,
+        "first-use .fmt compile failed while plain pdflatex succeeded"
+      )
+      entry.preamble_cached = false
+      entry.preamble_poisoned = true
+      entry.preamble_hash = run.preamble_plan.hash
+      notify_state_change(entry)
     end
 
     -- Multi-pass bibliography and rerun pipeline applies on full builds (or first edit build).
@@ -1601,7 +1772,7 @@ local function start_run(entry, req, callbacks)
     }, after_engine_pass)
   end
 
-  -- Ensure \include subdirectories exist under ws.build_dir without blocking the UI thread.
+  -- Ensure \include subdirectories exist, analyze preamble, and ensure .fmt before engine pass.
   read_file_async(run.tex_input, function(tex_content)
     if run.cancelled then
       finish_run(entry, run, {
@@ -1618,7 +1789,140 @@ local function start_run(entry, req, callbacks)
       shadow.ensure_include_dirs(ws, include_targets)
     end
 
-    run_engine_pass()
+    if type(tex_content) ~= "string" then
+      run_engine_pass()
+      return
+    end
+
+    local main_lines = split_tex_lines(tex_content)
+    run.orig_main_lines = main_lines
+
+    preamble.analyze_async(project, main_lines, run.cfg, function(plan)
+      if run.cancelled then
+        finish_run(entry, run, {
+          ok = false,
+          cancelled = true,
+          exit_code = -1,
+          pdf_updated = false,
+        })
+        return
+      end
+
+      run.preamble_plan = plan
+      if not plan or not plan.supported or not plan.hash then
+        entry.preamble_cached = false
+        entry.preamble_poisoned = false
+        entry.preamble_hash = nil
+        entry.state = "compiling"
+        notify_state_change(entry)
+        run_engine_pass()
+        return
+      end
+
+      if preamble.is_poisoned(project.project_hash, plan.hash) then
+        entry.preamble_cached = false
+        entry.preamble_poisoned = true
+        entry.preamble_hash = plan.hash
+        entry.state = "compiling"
+        notify_state_change(entry)
+        run_engine_pass()
+        return
+      end
+
+      local expected_fmt = preamble.resolve_fmt_path(ws, project, plan.hash, run.cfg.preamble.mode)
+      vim.uv.fs_stat(expected_fmt, function(st_err, st)
+        vim.schedule(function()
+          if run.cancelled then
+            finish_run(entry, run, {
+              ok = false,
+              cancelled = true,
+              exit_code = -1,
+              pdf_updated = false,
+            })
+            return
+          end
+
+          local has_cached = (not st_err) and st ~= nil and st.type == "file" and st.size > 0
+          if not has_cached then
+            entry.state = "dumping_preamble"
+            entry.preamble_cached = false
+            entry.preamble_poisoned = false
+            entry.preamble_hash = plan.hash
+            notify_state_change(entry)
+          end
+
+          local fmt_handle = nil
+          fmt_handle = preamble.ensure_format(project, ws, plan, run.cfg, function(fmt_res)
+            if fmt_handle and run.current_step == fmt_handle then
+              run.current_step = nil
+            end
+
+            if run.cancelled or (fmt_res and fmt_res.cancelled) then
+              finish_run(entry, run, {
+                ok = false,
+                cancelled = true,
+                exit_code = -1,
+                pdf_updated = false,
+              })
+              return
+            end
+
+            if not fmt_res or not fmt_res.ok or not fmt_res.fmt_path then
+              if not preamble.is_poisoned(project.project_hash, plan.hash) then
+                preamble.mark_poisoned(
+                  project.project_hash,
+                  plan.hash,
+                  (fmt_res and fmt_res.err) or "preamble format dump failed"
+                )
+              end
+              run.used_fmt = false
+              run.fmt_path = nil
+              entry.preamble_cached = false
+              entry.preamble_poisoned = true
+              entry.preamble_hash = plan.hash
+              entry.state = "compiling"
+              notify_state_change(entry)
+              run_engine_pass()
+              return
+            end
+
+            if not fmt_res.cached then
+              entry.preamble_dumps = entry.preamble_dumps + 1
+            end
+
+            if not fmt_res.skip_padding then
+              local padded_lines = preamble.build_shadow_main(main_lines, plan)
+              local padded_path = shadow.write_entrypoint(ws, run.main_relpath, padded_lines)
+              if not padded_path then
+                run.used_fmt = false
+                run.fmt_path = nil
+                entry.preamble_cached = false
+                entry.state = "compiling"
+                notify_state_change(entry)
+                run_engine_pass()
+                return
+              end
+              run.padded_main_written = true
+              run.tex_input = padded_path
+              ws.shadowed_files[main_norm] = padded_path
+            end
+
+            run.used_fmt = true
+            run.fmt_path = fmt_res.fmt_path
+            entry.preamble_cached = true
+            entry.preamble_poisoned = false
+            entry.preamble_hash = plan.hash
+            entry.state = "compiling"
+            notify_state_change(entry)
+            run_engine_pass()
+          end)
+
+          if fmt_handle and not fmt_handle.exited then
+            run.current_step = fmt_handle
+          end
+        end)
+      end)
+    end)
   end)
 end
 
@@ -1834,6 +2138,7 @@ end
 function M.reset()
   M.cancel_all()
   states = {}
+  preamble.reset()
   if type(state_listener) == "function" then
     pcall(state_listener, nil, nil)
   end

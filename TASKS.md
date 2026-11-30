@@ -55,28 +55,29 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 3: Preamble Precompilation (`.fmt` Dumping, Hashing, Quarantine, and Fallback)
+## Slice 3: Preamble Precompilation (`.fmt` Dumping, Hashing, Quarantine, and Fallback) [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/preamble_spec.lua` passing).
 - **Suggested thinking level**: Extra High (subtle TeX `initex` semantics, recursive `\input`/`.sty` dependency hashing, `%` padding invariants, and self-healing poison fallback).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/preamble.lua`
-  - Modify `lua/nuxifier/compiler.lua` (integrate `.fmt` dump step and auto-retry poison fallback)
-  - Modify `lua/nuxifier/init.lua` (wire `rebuild_preamble()`)
-  - Create `tests/preamble_spec.lua`
+  - [x] Modify `lua/nuxifier/preamble.lua`
+  - [x] Modify `lua/nuxifier/compiler.lua` (integrate `.fmt` dump step and auto-retry poison fallback)
+  - [x] Modify `lua/nuxifier/init.lua` (wire `rebuild_preamble()`)
+  - [x] Create `tests/preamble_spec.lua`
 - **Acceptance criteria**:
-  - `preamble.analyze` skips dumping for `lualatex`, `xelatex`, and classes in `preamble.unsafe_classes` (including `beamer`).
-  - `preamble.analyze` honors explicit `preamble.marker` (`% !nuxifier-endofdump`) and otherwise splits immediately before the first line matching `preamble.unsafe_packages` or `\addbibresource` / `\bibliography`, without reordering packages.
-  - `preamble.collect_dependencies` recursively resolves local `\input` / `\include` / `.sty` / `.cls` files (handling cyclic `\input` safely) and `compute_hash` changes whenever any local dependency or preamble line changes.
-  - `preamble.build_shadow_main` replaces lines `1 .. split_line - 1` with `%` lines so total line count and body line numbers remain identical to the original buffer.
-  - `preamble.ensure_format` runs `pdftex -ini -interaction=nonstopmode -jobname=<jobname> "&pdflatex" dump_preamble.tex` asynchronously and reuses cached `.fmt` files across identical hashes.
-  - Dump failure or first-use format compile failure poisons `(project_hash, preamble_hash)` and immediately succeeds via plain `pdflatex` fallback.
-  - `:NuxifierRebuildPreamble` clears poison state, removes old `.fmt`, and rebuilds cleanly.
+  - [x] `preamble.analyze` skips dumping for `lualatex`, `xelatex`, and classes in `preamble.unsafe_classes` (including `beamer`).
+  - [x] `preamble.analyze` honors explicit `preamble.marker` (`% !nuxifier-endofdump`) and otherwise splits immediately before the first line matching `preamble.unsafe_packages` or `\addbibresource` / `\bibliography`, without reordering packages.
+  - [x] `preamble.collect_dependencies` recursively resolves local `\input` / `\include` / `.sty` / `.cls` files (handling cyclic `\input` safely) and `compute_hash` changes whenever any local dependency or preamble line changes.
+  - [x] `preamble.build_shadow_main` replaces lines `1 .. split_line - 1` with `%` lines so total line count and body line numbers remain identical to the original buffer.
+  - [x] `preamble.ensure_format` runs `pdftex -ini -interaction=nonstopmode -jobname=<jobname> "&pdflatex" dump_preamble.tex` asynchronously and reuses cached `.fmt` files across identical hashes.
+  - [x] Dump failure or first-use format compile failure poisons `(project_hash, preamble_hash)` and immediately succeeds via plain `pdflatex` fallback.
+  - [x] `:NuxifierRebuildPreamble` clears poison state, removes old `.fmt`, and rebuilds cleanly.
 - **Required automated tests (`tests/preamble_spec.lua`)**:
-  - Prefix-split line calculation and 1-to-1 line-number preservation check on `sample_project/main.tex` (both default quarantine mode and `% !nuxifier-endofdump` override).
-  - Recursive dependency hash invalidation when editing `macros.tex` (in memory via dirty buffer or temp copy) and cycle guard on mutually recursive `\input` stubs.
-  - Engine/class skip tests (`lualatex`, `xelatex`, `beamer`).
-  - Real `pdftex -ini` dump + cached `.fmt` compile on `sample_project/main.tex` (plus benchmark assertion logging cold vs `.fmt` compile time).
-  - Failure and poison fallback test: force a failing dump (invalid macro in preamble or corrupted `.fmt`) and assert automatic plain fallback + poison flag + `:NuxifierRebuildPreamble` recovery.
+  - [x] Prefix-split line calculation and 1-to-1 line-number preservation check on `sample_project/main.tex` (both default quarantine mode and `% !nuxifier-endofdump` override).
+  - [x] Recursive dependency hash invalidation when editing `macros.tex` (in memory via dirty buffer or temp copy) and cycle guard on mutually recursive `\input` stubs.
+  - [x] Engine/class skip tests (`lualatex`, `xelatex`, `beamer`).
+  - [x] Real `pdftex -ini` dump + cached `.fmt` compile on `sample_project/main.tex` (plus benchmark assertion logging cold vs `.fmt` compile time).
+  - [x] Failure and poison fallback test: force a failing dump (invalid macro in preamble or corrupted `.fmt`) and assert automatic plain fallback + poison flag + `:NuxifierRebuildPreamble` recovery.
 
 ---
 
