@@ -1,0 +1,39 @@
+\section{Convergence Analysis}
+\label{sec:analysis}
+
+We consider a sequence $(x_k)_{k \in \N}$ in a Hilbert space $\mathcal{H}$ with inner product $\inner{\cdot}{\cdot}$.
+
+\begin{theorem}[Contraction Bound]
+\label{thm:contraction}
+Let $T \colon \mathcal{H} \to \mathcal{H}$ satisfy $\norm{T(x) - T(y)} \le \rho \norm{x - y}$ for some $\rho \in (0, 1)$ and all $x, y \in \mathcal{H}$.
+Then the iteration $x_{k+1} = T(x_k)$ converges to a unique fixed point $x^\star \in \mathcal{H}$, and
+\begin{equation}
+  \norm{x_k - x^\star} \le \frac{\rho^k}{1 - \rho} \norm{x_1 - x_0}.
+  \label{eq:fixed-point-rate}
+\end{equation}
+\end{theorem}
+
+\subsection{Pipeline Diagram}
+\label{subsec:diagram}
+
+Figure~\ref{fig:pipeline} sketches the incremental build pipeline inspired by classic typesetting systems~\cite{knuth1984texbook} and information flow models~\cite{shannon1948mathematical}.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=1.6cm,
+    box/.style={draw, rounded corners=2pt, minimum width=2.2cm, minimum height=0.8cm, align=center},
+    arrow/.style={-{Stealth[length=2.5mm]}, thick}
+  ]
+    \node[box] (buf) {Neovim Buffer};
+    \node[box, right=of buf] (shm) {Shadow \texttt{/dev/shm}};
+    \node[box, right=of shm] (tex) {\texttt{pdflatex} + \texttt{.fmt}};
+    \node[box, right=of tex] (pdf) {Atomic PDF};
+
+    \draw[arrow] (buf) -- (shm);
+    \draw[arrow] (shm) -- (tex);
+    \draw[arrow] (tex) -- (pdf);
+  \end{tikzpicture}
+  \caption{Shadow build and atomic swap pipeline.}
+  \label{fig:pipeline}
+\end{figure}

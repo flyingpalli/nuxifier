@@ -1,0 +1,36 @@
+% !TEX program = pdflatex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\input{macros}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[backend=biber,style=alphabetic]{biblatex}
+\addbibresource{refs.bib}
+
+\title{Nuxifier Sample Multi-File Fixture}
+\author{Nuxifier Test Suite}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\section{Introduction}
+\label{sec:intro}
+
+This sample fixture exercises \texttt{amsmath}, \texttt{tikz}, \texttt{biblatex}, a local preamble macro file, and a body subfile loaded via \verb|\input|.
+The main fixed-point bound appears in Theorem~\ref{thm:contraction} and Equation~\eqref{eq:fixed-point-rate}.
+
+\input{sections/analysis}
+
+\section{Summary}
+\label{sec:summary}
+
+For any $u, v \in \R^n$, Cauchy--Schwarz gives $\left|\inner{u}{v}\right| \le \norm{u}\norm{v}$.
+Key references include \cite{knuth1984texbook,shannon1948mathematical}.
+
+\printbibliography
+\end{document}

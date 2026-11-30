@@ -1,0 +1,216 @@
+---Health checks for `:checkhealth nuxifier`.
+
+local config = require("nuxifier.config")
+
+local M = {}
+
+---@param cmd string[]
+---@param timeout_ms integer | nil
+---@return boolean ok
+---@return string output
+local function run_probe(cmd, timeout_ms)
+  local ok, obj = pcall(function()
+    return vim.system(cmd, { text = true }):wait(timeout_ms or 3000)
+  end)
+  if not ok or not obj then
+    return false, ""
+  end
+  local out = (obj.stdout and obj.stdout ~= "" and obj.stdout) or (obj.stderr or "")
+  local first_line = vim.split(out, "\n", { plain = true })[1] or ""
+  return obj.code == 0, vim.trim(first_line)
+end
+
+---@param bin string
+---@param label string
+---@param severity "error" | "warn" | "info"
+---@param version_args string[] | nil
+---@param advice string | nil
+---@return boolean found
+local function check_binary(bin, label, severity, version_args, advice)
+  local path = vim.fn.exepath(bin)
+  if path == "" then
+    local msg = string.format("%s (%s) not found in PATH", label, bin)
+    if severity == "error" then
+      vim.health.error(msg, advice and { advice } or nil)
+    elseif severity == "warn" then
+      vim.health.warn(msg, advice and { advice } or nil)
+    else
+      vim.health.info(msg)
+    end
+    return false
+  end
+
+  if version_args then
+    local ok, line = run_probe(vim.list_extend({ bin }, version_args))
+    if ok and line ~= "" then
+      vim.health.ok(string.format("%s found at %s (%s)", label, path, line))
+      return true
+    end
+  end
+
+  vim.health.ok(string.format("%s found at %s", label, path))
+  return true
+end
+
+local function check_neovim()
+  vim.health.start("nuxifier: Neovim and Lua runtime")
+
+  local version = tostring(vim.version())
+  if vim.fn.has("nvim-0.10") == 1 then
+    vim.health.ok("Neovim version " .. version .. " (>= 0.10 required)")
+  else
+    vim.health.error("Neovim version " .. version .. " is unsupported", { "Upgrade to Neovim 0.10 or newer" })
+  end
+
+  local apis = {
+    { name = "vim.system", ok = vim.system ~= nil },
+    { name = "vim.uv", ok = vim.uv ~= nil },
+    { name = "vim.fs", ok = vim.fs ~= nil },
+    { name = "vim.diagnostic", ok = vim.diagnostic ~= nil },
+  }
+  for _, api in ipairs(apis) do
+    if api.ok then
+      vim.health.ok(api.name .. " is available")
+    else
+      vim.health.error(api.name .. " is missing")
+    end
+  end
+end
+
+local function check_tex_toolchain()
+  vim.health.start("nuxifier: TeX Live toolchain")
+
+  check_binary("pdflatex", "pdfLaTeX", "error", { "--version" }, "Install TeX Live (e.g. texlive-latex-base)")
+  check_binary("pdftex", "pdfTeX", "warn", { "--version" }, "Required for .fmt preamble precompilation")
+  check_binary("lualatex", "LuaLaTeX", "info", { "--version" })
+  check_binary("xelatex", "XeLaTeX", "info", { "--version" })
+  check_binary("biber", "Biber", "warn", { "--version" }, "Install biber for biblatex bibliography support")
+  check_binary("bibtex", "BibTeX", "warn", { "--version" }, "Install bibtex for BibTeX bibliography support")
+  check_binary("synctex", "SyncTeX CLI", "warn", { "help" }, "Install synctex for SyncTeX query diagnostics")
+
+  if vim.fn.executable("kpsewhich") == 1 then
+    local ok, mylatex_path = run_probe({ "kpsewhich", "mylatexformat.ltx" })
+    if ok and mylatex_path ~= "" then
+      vim.health.ok("mylatexformat.ltx found at " .. mylatex_path)
+    else
+      vim.health.info("mylatexformat.ltx not found (optional, native prefix-split .fmt dumping does not require it)")
+    end
+  else
+    vim.health.warn("kpsewhich not found in PATH")
+  end
+end
+
+local function check_viewer_and_ipc(cfg)
+  vim.health.start("nuxifier: PDF viewer and D-Bus IPC")
+
+  vim.health.info("Configured viewer: " .. cfg.viewer.name)
+  if cfg.viewer.name == "zathura" then
+    check_binary("zathura", "Zathura", "warn", { "--version" }, "Install zathura and zathura-pdf-poppler")
+
+    local has_gdbus = vim.fn.exepath("gdbus") ~= ""
+    local has_dbus_send = vim.fn.exepath("dbus-send") ~= ""
+    if has_gdbus then
+      vim.health.ok("gdbus found at " .. vim.fn.exepath("gdbus"))
+    end
+    if has_dbus_send then
+      vim.health.ok("dbus-send found at " .. vim.fn.exepath("dbus-send"))
+    end
+    if not has_gdbus and not has_dbus_send then
+      vim.health.warn("Neither gdbus nor dbus-send found in PATH", {
+        "Install libglib2.0-bin or dbus-bin for Zathura D-Bus IPC",
+      })
+    end
+  else
+    vim.health.info("Viewer integration disabled by config")
+  end
+
+  if vim.v.servername and vim.v.servername ~= "" then
+    vim.health.ok("Neovim RPC servername active: " .. vim.v.servername)
+  else
+    vim.health.info("No active v:servername (expected in headless runs, inverse search needs an RPC socket)")
+  end
+end
+
+local function check_shadow_storage(cfg)
+  vim.health.start("nuxifier: Shadow workspace storage")
+
+  local shm_root = "/dev/shm"
+  local stat = vim.uv.fs_stat(shm_root)
+  local writable = stat and stat.type == "directory" and vim.uv.fs_access(shm_root, "RWX")
+  if writable then
+    local fs_info = vim.uv.fs_statfs(shm_root)
+    if fs_info and fs_info.bavail and fs_info.bsize then
+      local free_mb = math.floor((fs_info.bavail * fs_info.bsize) / (1024 * 1024))
+      if free_mb >= cfg.shadow.min_shm_free_mb then
+        vim.health.ok(
+          string.format(
+            "/dev/shm is writable with %d MiB free (threshold: %d MiB)",
+            free_mb,
+            cfg.shadow.min_shm_free_mb
+          )
+        )
+      else
+        vim.health.warn(
+          string.format(
+            "/dev/shm has only %d MiB free (threshold: %d MiB), will fall back to cache dir",
+            free_mb,
+            cfg.shadow.min_shm_free_mb
+          )
+        )
+      end
+    else
+      vim.health.ok("/dev/shm is writable (free space stats unavailable)")
+    end
+  else
+    vim.health.warn("/dev/shm is unavailable or not writable, will use fallback cache directory")
+  end
+
+  local fallback_dir = cfg.shadow.fallback_dir or vim.fs.joinpath(vim.fn.stdpath("cache"), "nuxifier")
+  vim.health.info("Fallback cache directory: " .. fallback_dir)
+end
+
+local function check_plugin_state(cfg)
+  vim.health.start("nuxifier: Configuration and coexistence")
+
+  local ok, err = config.validate(cfg)
+  if ok then
+    vim.health.ok("Configuration is valid (setup called: " .. tostring(config.is_configured()) .. ")")
+  else
+    vim.health.error("Configuration validation failed: " .. tostring(err))
+  end
+
+  vim.health.info(
+    string.format(
+      "Engine=%s, Preamble=%s (%s), Partial=%s, Shortcuts=%s",
+      cfg.compiler.engine,
+      tostring(cfg.preamble.enabled),
+      cfg.preamble.mode,
+      tostring(cfg.partial.enabled),
+      tostring(cfg.shortcuts.enabled)
+    )
+  )
+
+  if vim.g.loaded_vimtex ~= nil then
+    vim.health.info(
+      "VimTeX detected (respect_vimtex="
+        .. tostring(cfg.coexistence.respect_vimtex)
+        .. ", override_vimtex_keymaps="
+        .. tostring(cfg.coexistence.override_vimtex_keymaps)
+        .. ")"
+    )
+  else
+    vim.health.info("VimTeX not loaded (standalone mode)")
+  end
+end
+
+---Entrypoint invoked by `:checkhealth nuxifier`.
+function M.check()
+  local cfg = config.get()
+  check_neovim()
+  check_tex_toolchain()
+  check_viewer_and_ipc(cfg)
+  check_shadow_storage(cfg)
+  check_plugin_state(cfg)
+end
+
+return M

@@ -1,0 +1,54 @@
+if vim.g.loaded_nuxifier == 1 then
+  return
+end
+vim.g.loaded_nuxifier = 1
+
+if vim.fn.has("nvim-0.10") ~= 1 then
+  vim.notify("nuxifier.nvim requires Neovim 0.10 or newer", vim.log.levels.ERROR)
+  return
+end
+
+local commands = {
+  NuxifierStart = {
+    fn = "start",
+    desc = "Start live LaTeX compilation for the current buffer",
+  },
+  NuxifierStop = {
+    fn = "stop",
+    desc = "Stop live LaTeX compilation for the current buffer",
+  },
+  NuxifierToggle = {
+    fn = "toggle",
+    desc = "Toggle live LaTeX compilation for the current buffer",
+  },
+  NuxifierFullBuild = {
+    fn = "full_build",
+    desc = "Run a full LaTeX build for the current project",
+  },
+  NuxifierRebuildPreamble = {
+    fn = "rebuild_preamble",
+    desc = "Invalidate and rebuild the precompiled preamble format",
+  },
+  NuxifierTogglePartial = {
+    fn = "toggle_partial",
+    desc = "Toggle partial-document fast compilation",
+  },
+  NuxifierForwardSync = {
+    fn = "forward_sync",
+    desc = "Jump PDF viewer to the current cursor line via SyncTeX",
+  },
+  NuxifierOutline = {
+    fn = "outline",
+    desc = "Show sections, frames, and labels for the current project",
+  },
+  NuxifierLog = {
+    fn = "open_log",
+    desc = "Open the latest TeX build log and diagnostics",
+  },
+}
+
+for name, spec in pairs(commands) do
+  vim.api.nvim_create_user_command(name, function()
+    require("nuxifier")[spec.fn]()
+  end, { desc = spec.desc })
+end
