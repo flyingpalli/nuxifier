@@ -3,6 +3,7 @@
 
 local config = require("nuxifier.config")
 local parser = require("nuxifier.parser")
+local partial = require("nuxifier.partial")
 local preamble = require("nuxifier.preamble")
 local shadow = require("nuxifier.shadow")
 
@@ -699,13 +700,17 @@ local function coalesce_requests(existing, incoming)
   local mode = (existing.mode == "full" or norm_in.mode == "full") and "full" or "partial"
   local trigger = (TRIGGER_PRIORITY[norm_in.trigger] >= TRIGGER_PRIORITY[existing.trigger]) and norm_in.trigger
     or existing.trigger
+  local cursor_line = norm_in.cursor_line
+  if cursor_line == nil and (norm_in.bufnr == nil or norm_in.bufnr == existing.bufnr) then
+    cursor_line = existing.cursor_line
+  end
 
   return {
     mode = mode,
     rebuild_preamble = (existing.rebuild_preamble == true) or (norm_in.rebuild_preamble == true),
     sync_to_root = (existing.sync_to_root == true) or (norm_in.sync_to_root == true),
     bufnr = (norm_in.bufnr ~= nil) and norm_in.bufnr or existing.bufnr,
-    cursor_line = (norm_in.cursor_line ~= nil) and norm_in.cursor_line or existing.cursor_line,
+    cursor_line = cursor_line,
     trigger = trigger,
   }
 end
@@ -1018,6 +1023,7 @@ local function snapshot_entry(entry)
     warnings = entry.warnings or 0,
     last_diagnostics = vim.deepcopy(entry.last_diagnostics or {}),
     last_log_path = entry.last_log_path,
+    last_sync_meta = entry.last_sync_meta and vim.deepcopy(entry.last_sync_meta) or nil,
   }
 end
 
@@ -1067,6 +1073,7 @@ local function ensure_entry(project)
       warnings = 0,
       last_diagnostics = {},
       last_log_path = nil,
+      last_sync_meta = nil,
       seq = 0,
     }
     states[project.project_hash] = entry
@@ -1294,9 +1301,167 @@ local function build_engine_cmd(run)
   return cmd
 end
 
----Restore unpadded main.tex input when falling back from `-fmt` to plain `pdflatex`.
+---Resolve the 1-indexed cursor line for a target buffer.
+---@param bufnr integer
+---@param explicit_line integer | nil
+---@return integer | nil
+local function resolve_cursor_line(bufnr, explicit_line)
+  if type(explicit_line) == "number" and explicit_line >= 1 then
+    return math.floor(explicit_line)
+  end
+  if vim.api.nvim_win_get_buf(0) == bufnr then
+    local ok_cur, pos = pcall(vim.api.nvim_win_get_cursor, 0)
+    if ok_cur and type(pos) == "table" and type(pos[1]) == "number" and pos[1] >= 1 then
+      return pos[1]
+    end
+  end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+      local ok_cur, pos = pcall(vim.api.nvim_win_get_cursor, win)
+      if ok_cur and type(pos) == "table" and type(pos[1]) == "number" and pos[1] >= 1 then
+        return pos[1]
+      end
+    end
+  end
+  return nil
+end
+
+---Attempt to extract an enclosing structural unit for a partial build request.
+---@param ws NuxifierWorkspace
+---@param project NuxifierProject
+---@param req NuxifierBuildRequest
+---@param cfg NuxifierConfig
+---@return NuxifierPartialSlice | nil
+local function resolve_partial_slice(ws, project, req, cfg)
+  local target_buf = (req.bufnr == nil or req.bufnr == 0) and vim.api.nvim_get_current_buf() or req.bufnr
+  if not vim.api.nvim_buf_is_valid(target_buf) or not vim.api.nvim_buf_is_loaded(target_buf) then
+    return nil
+  end
+  local raw_name = vim.api.nvim_buf_get_name(target_buf)
+  if raw_name == "" then
+    return nil
+  end
+  local source_file = normalize_abs(raw_name)
+  local main_norm = normalize_abs(project.main_tex)
+  if source_file ~= main_norm and relative_under(ws.root_dir, source_file) == nil then
+    return nil
+  end
+  local cursor_line = resolve_cursor_line(target_buf, req.cursor_line)
+  if not cursor_line then
+    return nil
+  end
+  local active_lines = vim.api.nvim_buf_get_lines(target_buf, 0, -1, false)
+  local granularity = cfg.partial and cfg.partial.granularity or "auto"
+  return partial.find_enclosing_unit(active_lines, cursor_line, source_file, granularity)
+end
+
+---Build `%`-padded preamble lines (lines 1 .. document_line - 1) for compiling against a precompiled `.fmt`.
+---@param main_lines string[]
+---@param plan NuxifierPreamblePlan
+---@param document_line integer
+---@return string[]
+local function build_padded_preamble_lines(main_lines, plan, document_line)
+  local out = {}
+  local split = math.min(plan.split_line, document_line)
+  for i = 1, split - 1 do
+    out[i] = "%"
+  end
+  for i = split, document_line - 1 do
+    out[i] = main_lines[i]
+  end
+  return out
+end
+
+---Build and write `src/partial_main.tex` and configure `run` for a `-jobname=partial` compile.
+---@param run table
+---@param use_fmt boolean
+---@return boolean ok
+local function prepare_partial_input(run, use_fmt)
+  local slice = run.partial_slice
+  local main_lines = run.orig_main_lines
+  local doc_line = run.partial_document_line
+  if not slice or type(main_lines) ~= "table" or type(doc_line) ~= "number" or doc_line <= 1 then
+    return false
+  end
+
+  local plan = run.preamble_plan
+  local padded = false
+  local preamble_lines = {}
+  if use_fmt and plan and plan.supported and type(plan.split_line) == "number" and plan.split_line > 1 then
+    preamble_lines = build_padded_preamble_lines(main_lines, plan, doc_line)
+    padded = true
+  else
+    for i = 1, doc_line - 1 do
+      preamble_lines[i] = main_lines[i]
+    end
+  end
+
+  local main_aux_path = nil
+  if run.cfg.partial and run.cfg.partial.import_main_aux then
+    local candidate = vim.fs.joinpath(run.ws.build_dir, run.project.jobname .. ".aux")
+    local st = vim.uv.fs_stat(candidate)
+    if st and st.type == "file" and st.size > 0 then
+      main_aux_path = candidate
+    end
+  end
+
+  local partial_doc = partial.build_document(preamble_lines, slice, {
+    main_aux_path = main_aux_path,
+    use_nofiles = true,
+    padded_preamble = padded,
+  })
+
+  local synth_path = shadow.write_entrypoint(run.ws, "partial_main.tex", partial_doc.lines)
+  if not synth_path then
+    return false
+  end
+
+  run.jobname = "partial"
+  run.tex_input = synth_path
+  run.build_pdf = vim.fs.joinpath(run.ws.build_dir, "partial.pdf")
+  run.live_pdf = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".pdf")
+  run.live_synctex = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".synctex.gz")
+  run.log_path = vim.fs.joinpath(run.ws.build_dir, "partial.log")
+  run.root_pdf = nil
+  run.line_offset = partial_doc.line_offset
+  run.source_override = slice.source_file
+  run.synthetic_file = synth_path
+  run.partial_padded = padded
+  return true
+end
+
+---Convert a partial build run cleanly back to a full build when no enclosing unit or preamble is available.
+---@param entry table
+---@param run table
+local function fallback_run_to_full(entry, run)
+  run.req.mode = "full"
+  run.partial_slice = nil
+  run.partial_document_line = nil
+  run.partial_padded = false
+  run.jobname = run.project.jobname
+  run.tex_input = run.orig_main_shadow or run.project.main_tex
+  run.build_pdf = vim.fs.joinpath(run.ws.build_dir, run.project.jobname .. ".pdf")
+  run.live_pdf = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".pdf")
+  run.live_synctex = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".synctex.gz")
+  run.log_path = vim.fs.joinpath(run.ws.build_dir, run.project.jobname .. ".log")
+  run.root_pdf = (run.req.sync_to_root == true)
+      and vim.fs.joinpath(run.project.root_dir, run.project.jobname .. ".pdf")
+    or nil
+  run.line_offset = 0
+  run.source_override = nil
+  run.synthetic_file = nil
+  entry.last_mode = "full"
+  notify_state_change(entry)
+end
+
+---Restore unpadded main.tex (or unpadded partial_main.tex) input when falling back from `-fmt` to plain `pdflatex`.
 ---@param run table
 local function restore_plain_main_input(run)
+  if run.req and run.req.mode == "partial" and run.partial_slice then
+    prepare_partial_input(run, false)
+    return
+  end
+
   if not run.padded_main_written then
     return
   end
@@ -1362,6 +1527,15 @@ local function finish_run(entry, run, outcome)
   local live_synctex = (run.live_synctex and vim.uv.fs_stat(run.live_synctex) ~= nil) and run.live_synctex or nil
   local log_path = (run.log_path and vim.uv.fs_stat(run.log_path) ~= nil) and run.log_path or nil
 
+  ---@type NuxifierSyncMeta
+  local build_meta = {
+    mode = run.req.mode,
+    live_pdf = live_pdf,
+    line_offset = run.line_offset or 0,
+    source_override = run.source_override,
+    synthetic_file = run.synthetic_file,
+  }
+
   ---@param final_outcome { ok: boolean, cancelled: boolean, exit_code: integer, pdf_updated: boolean }
   ---@param diag_items NuxifierDiagnosticItem[] | nil
   ---@param diag_counts NuxifierDiagnosticCounts | nil
@@ -1390,6 +1564,9 @@ local function finish_run(entry, run, outcome)
     end
 
     entry.last_result = result
+    if final_outcome.pdf_updated then
+      entry.last_sync_meta = vim.deepcopy(build_meta)
+    end
     if log_path then
       entry.last_log_path = log_path
     end
@@ -1437,15 +1614,6 @@ local function finish_run(entry, run, outcome)
     finalize(outcome, nil, nil)
     return
   end
-
-  ---@type NuxifierSyncMeta
-  local build_meta = {
-    mode = run.req.mode,
-    live_pdf = live_pdf,
-    line_offset = run.line_offset or 0,
-    source_override = run.source_override,
-    synthetic_file = run.synthetic_file,
-  }
 
   ---@param tex_items NuxifierDiagnosticItem[]
   local function publish_and_finalize(tex_items)
@@ -1520,10 +1688,11 @@ local function start_run(entry, req, callbacks)
 
   local cfg = config.get()
   local project = vim.deepcopy(entry.project)
+  local run_req = vim.deepcopy(req)
   local run = {
     id = entry.seq,
     project = project,
-    req = req,
+    req = run_req,
     cfg = cfg,
     callbacks = callbacks,
     cancelled = false,
@@ -1550,9 +1719,13 @@ local function start_run(entry, req, callbacks)
     fmt_fallback_tried = false,
     fmt_fallback_poisoned = false,
     orig_main_lines = nil,
+    orig_main_shadow = nil,
     orig_main_was_shadowed = false,
     main_relpath = nil,
     padded_main_written = false,
+    partial_slice = nil,
+    partial_document_line = nil,
+    partial_padded = false,
     line_offset = 0,
     source_override = nil,
     synthetic_file = nil,
@@ -1560,7 +1733,7 @@ local function start_run(entry, req, callbacks)
 
   entry.active_run = run
   entry.state = "compiling"
-  entry.last_mode = req.mode
+  entry.last_mode = run.req.mode
   notify_state_change(entry)
 
   local ws, ws_err = shadow.ensure(project, cfg)
@@ -1599,7 +1772,7 @@ local function start_run(entry, req, callbacks)
   run.ws = ws
   run.env = shadow.build_env(ws)
 
-  if req.rebuild_preamble then
+  if run.req.rebuild_preamble then
     preamble.clear_poison(project.project_hash)
     preamble.clear_cache(ws)
     entry.preamble_cached = false
@@ -1610,16 +1783,36 @@ local function start_run(entry, req, callbacks)
 
   local main_norm = normalize_abs(project.main_tex)
   local orig_shadow = ws.shadowed_files[main_norm]
+  run.orig_main_shadow = orig_shadow
   run.orig_main_was_shadowed = orig_shadow ~= nil
   run.main_relpath = relative_under(ws.root_dir, main_norm) or vim.fs.basename(main_norm)
   run.tex_input = orig_shadow or project.main_tex
-  run.build_pdf = vim.fs.joinpath(ws.build_dir, run.jobname .. ".pdf")
-  run.live_pdf = vim.fs.joinpath(ws.live_dir, run.jobname .. ".pdf")
-  run.live_synctex = vim.fs.joinpath(ws.live_dir, run.jobname .. ".synctex.gz")
-  run.log_path = vim.fs.joinpath(ws.build_dir, run.jobname .. ".log")
-  run.root_pdf = (req.mode == "full" and req.sync_to_root == true)
-      and vim.fs.joinpath(project.root_dir, run.jobname .. ".pdf")
-    or nil
+  run.live_pdf = vim.fs.joinpath(ws.live_dir, project.jobname .. ".pdf")
+  run.live_synctex = vim.fs.joinpath(ws.live_dir, project.jobname .. ".synctex.gz")
+
+  if run.req.mode == "partial" then
+    local slice = resolve_partial_slice(ws, project, run.req, cfg)
+    if slice then
+      run.partial_slice = slice
+      run.jobname = "partial"
+      run.build_pdf = vim.fs.joinpath(ws.build_dir, "partial.pdf")
+      run.log_path = vim.fs.joinpath(ws.build_dir, "partial.log")
+      run.root_pdf = nil
+      run.source_override = slice.source_file
+      local slice_includes = extract_include_targets(table.concat(slice.lines, "\n"))
+      if #slice_includes > 0 then
+        shadow.ensure_include_dirs(ws, slice_includes)
+      end
+    else
+      fallback_run_to_full(entry, run)
+    end
+  else
+    run.build_pdf = vim.fs.joinpath(ws.build_dir, run.jobname .. ".pdf")
+    run.log_path = vim.fs.joinpath(ws.build_dir, run.jobname .. ".log")
+    run.root_pdf = (run.req.sync_to_root == true)
+        and vim.fs.joinpath(project.root_dir, run.jobname .. ".pdf")
+      or nil
+  end
 
   local function promote_pdf()
     if run.cancelled then
@@ -1653,7 +1846,7 @@ local function start_run(entry, req, callbacks)
         return
       end
 
-      if req.mode == "full" then
+      if run.req.mode == "full" then
         entry.has_completed_full_build = true
       end
 
@@ -1776,8 +1969,8 @@ local function start_run(entry, req, callbacks)
     end
 
     -- Multi-pass bibliography and rerun pipeline applies on full builds (or first edit build).
-    local allow_multipass = (req.mode == "full")
-      and (req.trigger ~= "edit" or not entry.has_completed_full_build)
+    local allow_multipass = (run.req.mode == "full")
+      and (run.req.trigger ~= "edit" or not entry.has_completed_full_build)
     if not allow_multipass then
       promote_pdf()
       return
@@ -1904,12 +2097,74 @@ local function start_run(entry, req, callbacks)
     end
 
     if type(tex_content) ~= "string" then
+      if run.req.mode == "partial" then
+        fallback_run_to_full(entry, run)
+      end
       run_engine_pass()
       return
     end
 
     local main_lines = split_tex_lines(tex_content)
     run.orig_main_lines = main_lines
+
+    if run.req.mode == "partial" and run.partial_slice then
+      local _, doc_line = partial.extract_preamble(main_lines)
+      if not doc_line or doc_line <= 1 then
+        fallback_run_to_full(entry, run)
+      else
+        run.partial_document_line = doc_line
+      end
+    end
+
+    ---@param use_fmt boolean
+    ---@param fmt_path string | nil
+    ---@param skip_padding boolean
+    local function launch_engine(use_fmt, fmt_path, skip_padding)
+      if run.req.mode == "partial" and run.partial_slice then
+        -- mylatexformat skips preamble lines before \begin{document}, which would skip \nofiles and main.aux import.
+        local effective_fmt = use_fmt and not skip_padding
+        local ok_partial = prepare_partial_input(run, effective_fmt)
+        if not ok_partial then
+          fallback_run_to_full(entry, run)
+          run.used_fmt = false
+          run.fmt_path = nil
+          entry.preamble_cached = false
+        else
+          run.used_fmt = effective_fmt
+          run.fmt_path = effective_fmt and fmt_path or nil
+          if not effective_fmt then
+            entry.preamble_cached = false
+          end
+        end
+        entry.state = "compiling"
+        notify_state_change(entry)
+        run_engine_pass()
+        return
+      end
+
+      if use_fmt and not skip_padding then
+        local padded_lines = preamble.build_shadow_main(main_lines, run.preamble_plan)
+        local padded_path = shadow.write_entrypoint(ws, run.main_relpath, padded_lines)
+        if not padded_path then
+          run.used_fmt = false
+          run.fmt_path = nil
+          entry.preamble_cached = false
+          entry.state = "compiling"
+          notify_state_change(entry)
+          run_engine_pass()
+          return
+        end
+        run.padded_main_written = true
+        run.tex_input = padded_path
+        ws.shadowed_files[main_norm] = padded_path
+      end
+
+      run.used_fmt = use_fmt == true
+      run.fmt_path = use_fmt and fmt_path or nil
+      entry.state = "compiling"
+      notify_state_change(entry)
+      run_engine_pass()
+    end
 
     preamble.analyze_async(project, main_lines, run.cfg, function(plan)
       if run.cancelled then
@@ -1927,9 +2182,7 @@ local function start_run(entry, req, callbacks)
         entry.preamble_cached = false
         entry.preamble_poisoned = false
         entry.preamble_hash = nil
-        entry.state = "compiling"
-        notify_state_change(entry)
-        run_engine_pass()
+        launch_engine(false, nil, false)
         return
       end
 
@@ -1937,9 +2190,7 @@ local function start_run(entry, req, callbacks)
         entry.preamble_cached = false
         entry.preamble_poisoned = true
         entry.preamble_hash = plan.hash
-        entry.state = "compiling"
-        notify_state_change(entry)
-        run_engine_pass()
+        launch_engine(false, nil, false)
         return
       end
 
@@ -1989,14 +2240,10 @@ local function start_run(entry, req, callbacks)
                   (fmt_res and fmt_res.err) or "preamble format dump failed"
                 )
               end
-              run.used_fmt = false
-              run.fmt_path = nil
               entry.preamble_cached = false
               entry.preamble_poisoned = true
               entry.preamble_hash = plan.hash
-              entry.state = "compiling"
-              notify_state_change(entry)
-              run_engine_pass()
+              launch_engine(false, nil, false)
               return
             end
 
@@ -2004,31 +2251,10 @@ local function start_run(entry, req, callbacks)
               entry.preamble_dumps = entry.preamble_dumps + 1
             end
 
-            if not fmt_res.skip_padding then
-              local padded_lines = preamble.build_shadow_main(main_lines, plan)
-              local padded_path = shadow.write_entrypoint(ws, run.main_relpath, padded_lines)
-              if not padded_path then
-                run.used_fmt = false
-                run.fmt_path = nil
-                entry.preamble_cached = false
-                entry.state = "compiling"
-                notify_state_change(entry)
-                run_engine_pass()
-                return
-              end
-              run.padded_main_written = true
-              run.tex_input = padded_path
-              ws.shadowed_files[main_norm] = padded_path
-            end
-
-            run.used_fmt = true
-            run.fmt_path = fmt_res.fmt_path
             entry.preamble_cached = true
             entry.preamble_poisoned = false
             entry.preamble_hash = plan.hash
-            entry.state = "compiling"
-            notify_state_change(entry)
-            run_engine_pass()
+            launch_engine(true, fmt_res.fmt_path, fmt_res.skip_padding == true)
           end)
 
           if fmt_handle and not fmt_handle.exited then

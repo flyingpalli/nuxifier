@@ -105,24 +105,25 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 5: Partial-Document Fast Path
+## Slice 5: Partial-Document Fast Path [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/partial_spec.lua` passing).
 - **Suggested thinking level**: Extra High (robust LaTeX block/environment boundary detection, `.aux` preservation without corruption, and exact line-offset math).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/partial.lua`
-  - Modify `lua/nuxifier/compiler.lua` (integrate partial compilation and fallback when cursor is outside units)
-  - Modify `lua/nuxifier/init.lua` (wire `toggle_partial()`)
-  - Create `tests/partial_spec.lua`
+  - [x] Modify `lua/nuxifier/partial.lua`
+  - [x] Modify `lua/nuxifier/compiler.lua` (integrate partial compilation and fallback when cursor is outside units)
+  - [x] Modify `lua/nuxifier/init.lua` (wire `toggle_partial()`)
+  - [x] Create `tests/partial_spec.lua`
 - **Acceptance criteria**:
-  - `partial.find_enclosing_unit` detects Beamer `\begin{frame}...\end{frame}`, `\subsection`, `\section`, and `\chapter` around `cursor_line`, honoring `partial.granularity` and ignoring commented lines (`% ...`).
-  - Cursor inside preamble or outside any unit returns `nil`, triggering clean fallback to a full build.
-  - `partial.build_document` wraps the slice with `\nofiles` and optional read-only `main.aux` import, works with both plain and `.fmt`-padded preambles, and returns exact `line_offset`.
-  - Partial builds compile with `-jobname=partial` so `build/<jobname>.aux` is never overwritten.
-  - Diagnostics and SyncTeX coordinates from partial builds translate back to the exact real line in the active buffer (including when editing a subfile like `sections/analysis.tex`).
+  - [x] `partial.find_enclosing_unit` detects Beamer `\begin{frame}...\end{frame}`, `\subsection`, `\section`, and `\chapter` around `cursor_line`, honoring `partial.granularity` and ignoring commented lines (`% ...`).
+  - [x] Cursor inside preamble or outside any unit returns `nil`, triggering clean fallback to a full build.
+  - [x] `partial.build_document` wraps the slice with `\nofiles` and optional read-only `main.aux` import, works with both plain and `.fmt`-padded preambles, and returns exact `line_offset`.
+  - [x] Partial builds compile with `-jobname=partial` so `build/<jobname>.aux` is never overwritten.
+  - [x] Diagnostics and SyncTeX coordinates from partial builds translate back to the exact real line in the active buffer (including when editing a subfile like `sections/analysis.tex`).
 - **Required automated tests (`tests/partial_spec.lua`)**:
-  - Unit tests for `frame`, `subsection`, `section`, `chapter`, nested boundaries, commented headers, and preamble-cursor `nil` fallback.
-  - Line-offset round-trip assertion (`partial_line - line_offset == real_line`) across both plain and `.fmt`-padded wrappers.
-  - Real `pdflatex` compile of a partial slice extracted from `sample_project/sections/analysis.tex`, verifying valid PDF output, unchanged `main.aux`, and resolved `\ref`/`\cite` imported from `main.aux`.
+  - [x] Unit tests for `frame`, `subsection`, `section`, `chapter`, nested boundaries, commented headers, and preamble-cursor `nil` fallback.
+  - [x] Line-offset round-trip assertion (`partial_line - line_offset == real_line`) across both plain and `.fmt`-padded wrappers.
+  - [x] Real `pdflatex` compile of a partial slice extracted from `sample_project/sections/analysis.tex`, verifying valid PDF output, unchanged `main.aux`, and resolved `\ref`/`\cite` imported from `main.aux`.
 
 ---
 

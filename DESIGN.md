@@ -217,7 +217,7 @@ Given the active buffer lines and 1-indexed `cursor_line`:
 `partial.build_document(preamble_lines, slice, opts)` produces `src/partial_main.tex`:
 - If `preamble_lines` uses a precompiled `.fmt`, emit `%` padding lines plus tail preamble lines. Otherwise emit the full preamble lines.
 - When `opts.use_nofiles` is true (default), emit `\nofiles` before `\begin{document}` so the partial build does not overwrite `main.aux`.
-- When `opts.import_main_aux` is true and `build/<jobname>.aux` exists, emit `\AtBeginDocument{\makeatletter\InputIfFileExists{<build_dir>/<jobname>.aux}{}{}\makeatother}` so `\ref`, `\eqref`, and `\cite` keep resolving from the last full build.
+- When `opts.import_main_aux` is true and `build/<jobname>.aux` exists, emit `\AtBeginDocument{\makeatletter\InputIfFileExists{"\detokenize{<build_dir>/<jobname>.aux}"}{}{}\makeatother}` (quoting `\detokenize{...}` so underscores and spaces in shadow paths never trigger TeX math-mode errors) so `\ref`, `\eqref`, and BibTeX `\cite` keep resolving from the last full build. When `biblatex` is loaded (`\blx@bblfile` defined), also redirect `\blx@bblfile` to read `build/<jobname>.bbl` read-only so `biblatex` citations resolve under `-jobname=partial` without touching `main.bbl`.
 - Emit `\begin{document}`, the extracted `slice.lines`, and `\end{document}`.
 - Record `line_offset = partial_slice_start_line - slice.start_line` so any line `L` inside the slice maps back via `real_line = L - line_offset`, and record `source_override = slice.source_file`.
 - Compile with `-jobname=partial` so auxiliary files never collide with full builds.

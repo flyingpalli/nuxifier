@@ -37,6 +37,23 @@ local project_diagnostics = {}
 ---@type table<string, string>
 local project_log_path = {}
 
+---@type table<string, boolean>
+local project_partial = {}
+
+---@type table<string, integer>
+local project_toggle_run_count = {}
+
+---Resolve whether partial compilation is enabled for a project (per-project override or config default).
+---@param project_hash string | nil
+---@param cfg NuxifierConfig
+---@return boolean
+local function resolve_partial_enabled(project_hash, cfg)
+  if project_hash and project_partial[project_hash] ~= nil then
+    return project_partial[project_hash]
+  end
+  return cfg.partial.enabled == true
+end
+
 ---Normalize a path to a clean absolute path.
 ---@param path string
 ---@return string
@@ -88,9 +105,14 @@ local function ensure_project_status(project, cfg)
   local resolved_cfg = cfg or config.get()
   local hash = project.project_hash
   local st = project_status[hash]
+  local partial_on = resolve_partial_enabled(hash, resolved_cfg)
   if not st then
     st = default_status(resolved_cfg)
+    st.partial_enabled = partial_on
+    st.mode = partial_on and "partial" or "full"
     project_status[hash] = st
+  else
+    st.partial_enabled = partial_on
   end
   st.engine = project.engine
   st.root = project.root_dir
@@ -103,9 +125,22 @@ end
 ---@param snap table
 local function apply_compiler_snapshot(project, snap)
   local cfg = config.get()
+  local hash = project.project_hash
   local st = ensure_project_status(project, cfg)
+  local partial_on = resolve_partial_enabled(hash, cfg)
   st.state = snap.state or "idle"
-  st.mode = snap.mode or st.mode
+  st.partial_enabled = partial_on
+
+  local toggle_rc = project_toggle_run_count[hash]
+  local is_busy = (snap.has_active_run == true) or (snap.pending_req ~= nil)
+  if is_busy then
+    st.mode = snap.mode or st.mode
+  elseif toggle_rc ~= nil and (snap.run_count or 0) <= toggle_rc then
+    st.mode = partial_on and "partial" or "full"
+  else
+    st.mode = snap.mode or (partial_on and "partial" or "full")
+  end
+
   st.engine = snap.engine or project.engine
   st.root = snap.root or project.root_dir
   if snap.preamble_cached ~= nil then
@@ -121,14 +156,13 @@ local function apply_compiler_snapshot(project, snap)
     st.warnings = snap.warnings
   end
   if type(snap.last_diagnostics) == "table" then
-    project_diagnostics[project.project_hash] = vim.deepcopy(snap.last_diagnostics)
+    project_diagnostics[hash] = vim.deepcopy(snap.last_diagnostics)
   end
   local log_p = snap.last_log_path or (snap.last_result and snap.last_result.log_path)
   if type(log_p) == "string" and log_p ~= "" then
-    project_log_path[project.project_hash] = log_p
+    project_log_path[hash] = log_p
   end
   st.last_duration_ms = snap.last_duration_ms
-  st.partial_enabled = cfg.partial.enabled
 end
 
 ---Sync any states tracked by compiler.lua into local status tables.
@@ -146,6 +180,8 @@ compiler.set_state_listener(function(project, snap)
     project_meta = {}
     project_diagnostics = {}
     project_log_path = {}
+    project_partial = {}
+    project_toggle_run_count = {}
     return
   end
   apply_compiler_snapshot(project, snap)
@@ -232,6 +268,10 @@ function M.status(bufnr)
   local snap = compiler.get_state(hash)
   if snap and snap.project then
     apply_compiler_snapshot(snap.project, snap)
+  elseif project_status[hash] then
+    local partial_on = resolve_partial_enabled(hash, cfg)
+    project_status[hash].partial_enabled = partial_on
+    project_status[hash].mode = partial_on and "partial" or "full"
   end
 
   local st = project_status[hash] or default_status(cfg)
@@ -330,9 +370,44 @@ end
 
 ---Toggle partial-document fast compilation for the current project.
 ---@param bufnr integer | nil
+---@return boolean | nil enabled
+---@return string | nil err
 function M.toggle_partial(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: toggle_partial() is not implemented yet (see TASKS.md Slice 5)", vim.log.levels.WARN)
+  local cfg = config.get()
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+
+  local project, err = root.detect(target_buf, cfg)
+  if not project then
+    local hash = resolve_tracked_hash(target_buf, explicit_buf, cfg)
+    if hash and project_meta[hash] then
+      project = project_meta[hash]
+    end
+  end
+
+  if not project then
+    local msg = tostring(err or "no LaTeX project found")
+    vim.notify("nuxifier: " .. msg, vim.log.levels.WARN)
+    return nil, msg
+  end
+
+  local hash = project.project_hash
+  local st = ensure_project_status(project, cfg)
+  local next_enabled = not resolve_partial_enabled(hash, cfg)
+  project_partial[hash] = next_enabled
+
+  local snap = compiler.get_state(hash)
+  project_toggle_run_count[hash] = (snap and snap.run_count) or 0
+  st.partial_enabled = next_enabled
+  if not (snap and (snap.has_active_run or snap.pending_req ~= nil)) then
+    st.mode = next_enabled and "partial" or "full"
+  end
+
+  vim.notify(
+    "nuxifier: partial compilation " .. (next_enabled and "enabled" or "disabled"),
+    vim.log.levels.INFO
+  )
+  return next_enabled, nil
 end
 
 ---Perform SyncTeX forward search from the current cursor position.
