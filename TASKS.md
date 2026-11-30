@@ -30,27 +30,28 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 2: Single-Flight Compiler Queue, Bibliography Pipeline, and Atomic PDF Swap
+## Slice 2: Single-Flight Compiler Queue, Bibliography Pipeline, and Atomic PDF Swap [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/compiler_spec.lua` passing).
 - **Suggested thinking level**: Extra High (concurrency, libuv timers, detached process-group termination, and atomic file replacement).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/compiler.lua`
-  - Modify `lua/nuxifier/init.lua` (wire `status()` updates and `full_build()`)
-  - Create `tests/compiler_spec.lua`
+  - [x] Modify `lua/nuxifier/compiler.lua`
+  - [x] Modify `lua/nuxifier/init.lua` (wire `status()` updates and `full_build()`)
+  - [x] Create `tests/compiler_spec.lua`
 - **Acceptance criteria**:
-  - `compiler.schedule` debounces rapid triggers by `config.debounce_ms` and enforces at most one active build pipeline per `project_hash`.
-  - Requests arriving during an active build coalesce into one pending request (`full` > `partial`, `rebuild_preamble` and `sync_to_root` sticky).
-  - Stale draft builds (`trigger == "edit"`) terminate cleanly via detached process-group `SIGTERM` followed by `SIGKILL` after `cancel_grace_ms`. `compiler.cancel_all()` leaves zero lingering child processes.
-  - Full builds detect `.bcf` / `.aux` bibliography changes, run `biber` or `bibtex` automatically, and rerun `pdflatex` up to `compiler.max_reruns` times when rerun warnings appear.
-  - `compiler.stage_and_swap_pdf` validates `%PDF-` header and `%%EOF` trailer before atomically renaming into `live/<jobname>.pdf` and `live/<jobname>.synctex.gz`.
-  - Syntax errors leave the previous `live/<jobname>.pdf` byte-for-byte intact.
-  - Optional `sync_to_root` copies and atomically renames the validated PDF back to `<root_dir>/<jobname>.pdf` on full builds.
-  - `require("nuxifier").status()` reflects live state transitions (`idle`, `debouncing`, `compiling`, `error`) and `last_duration_ms`.
+  - [x] `compiler.schedule` debounces rapid triggers by `config.debounce_ms` and enforces at most one active build pipeline per `project_hash`.
+  - [x] Requests arriving during an active build coalesce into one pending request (`full` > `partial`, `rebuild_preamble` and `sync_to_root` sticky).
+  - [x] Stale draft builds (`trigger == "edit"`) terminate cleanly via detached process-group `SIGTERM` followed by `SIGKILL` after `cancel_grace_ms`. `compiler.cancel_all()` leaves zero lingering child processes.
+  - [x] Full builds detect `.bcf` / `.aux` bibliography changes, run `biber` or `bibtex` automatically, and rerun `pdflatex` up to `compiler.max_reruns` times when rerun warnings appear.
+  - [x] `compiler.stage_and_swap_pdf` validates `%PDF-` header and `%%EOF` trailer before atomically renaming into `live/<jobname>.pdf` and `live/<jobname>.synctex.gz`.
+  - [x] Syntax errors leave the previous `live/<jobname>.pdf` byte-for-byte intact.
+  - [x] Optional `sync_to_root` copies and atomically renames the validated PDF back to `<root_dir>/<jobname>.pdf` on full builds.
+  - [x] `require("nuxifier").status()` reflects live state transitions (`idle`, `debouncing`, `compiling`, `error`) and `last_duration_ms`.
 - **Required automated tests (`tests/compiler_spec.lua`)**:
-  - Full pipeline compile of `tests/fixtures/sample_project/main.tex` produces a valid `live/main.pdf` with resolved citations and references.
-  - Non-destructive failure test: inject a LaTeX syntax error into a shadowed buffer, rebuild, verify build reports `ok = false` while `live/main.pdf` preserves the previous valid PDF bytes.
-  - Single-flight coalescing test: fire 5 rapid `compiler.schedule` calls within 50 ms and assert at most 1–2 compiler invocations execute and the final PDF matches the latest buffer edit.
-  - Process cancellation test: start a build, call `compiler.cancel(project_hash)`, verify callback receives `cancelled = true` and child process is no longer alive.
+  - [x] Full pipeline compile of `tests/fixtures/sample_project/main.tex` produces a valid `live/main.pdf` with resolved citations and references.
+  - [x] Non-destructive failure test: inject a LaTeX syntax error into a shadowed buffer, rebuild, verify build reports `ok = false` while `live/main.pdf` preserves the previous valid PDF bytes.
+  - [x] Single-flight coalescing test: fire 5 rapid `compiler.schedule` calls within 50 ms and assert at most 1–2 compiler invocations execute and the final PDF matches the latest buffer edit.
+  - [x] Process cancellation test: start a build, call `compiler.cancel(project_hash)`, verify callback receives `cancelled = true` and child process is no longer alive.
 
 ---
 

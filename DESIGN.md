@@ -237,7 +237,7 @@ The PDF viewer always watches `live/<jobname>.pdf`, never `build/<jobname>.pdf`.
    - Compile exit code is `0` (or non-fatal with valid output PDF only if explicitly allowed, default requires exit code `0`).
    - If validation fails, `live/<jobname>.pdf` is untouched, so syntax errors mid-edit never blank or corrupt the preview.
 3. Same-filesystem atomic swap (`live/` and `build/` both sit inside `/dev/shm` or the same cache dir):
-   - Copy or hardlink `build/<out>.pdf` to `live/.<jobname>.pdf.tmp.<seq>`.
+   - Copy `build/<out>.pdf` to `live/.<jobname>.pdf.tmp.<seq>` (avoid hardlinking because `pdflatex` opens `build/<out>.pdf` with truncation on the same inode on later runs, which would corrupt `live/<jobname>.pdf` in place).
    - Call `vim.uv.fs_rename(tmp_pdf, live_pdf)` (atomic POSIX `rename(2)`).
    - Repeat for `live/<jobname>.synctex.gz` so PDF and SyncTeX stay paired.
 4. Optional sync to project root (`compiler.sync_pdf_to_root = true` on full build / save):

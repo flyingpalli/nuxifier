@@ -1,6 +1,9 @@
 ---Single-flight async LaTeX compiler queue, process-group cleanup, and atomic PDF staging.
 ---See DESIGN.md (Single-Flight Job Queue, Atomic PDF Staging) and TASKS.md (Slice 2).
 
+local config = require("nuxifier.config")
+local shadow = require("nuxifier.shadow")
+
 ---@class NuxifierBuildRequest
 ---@field mode "full" | "partial"
 ---@field rebuild_preamble boolean | nil
@@ -26,35 +29,510 @@
 
 local M = {}
 
----Schedule a debounced single-flight build for a project, coalescing rapid triggers.
----@param project NuxifierProject
----@param req NuxifierBuildRequest
----@param on_done fun(result: NuxifierBuildResult) | nil
-function M.schedule(project, req, on_done)
-  local _, _, _ = project, req, on_done
-  error("nuxifier.compiler.schedule: not implemented yet (see TASKS.md Slice 2)")
+local DIR_MODE = 493 -- 0755
+local FILE_MODE = 438 -- 0666 (subject to umask)
+local READ_CHUNK_SIZE = 65536
+local PDF_HEADER = "%PDF-"
+local PDF_TAIL_SCAN_BYTES = 64
+
+---@type table<string, integer>
+local TRIGGER_PRIORITY = {
+  edit = 1,
+  save = 2,
+  manual = 3,
+}
+
+---@type string[]
+local RERUN_PATTERNS = {
+  "Rerun to get cross%-references right",
+  "Rerun to get citations correct",
+  "Rerun to get outlines right",
+  "Rerun to get the bars right",
+  "Rerun to get the final file",
+  "Rerun to get transparencies right",
+  "Please rerun LaTeX",
+  "Please %(re%)run LaTeX",
+  "Rerun LaTeX",
+  "Label%(s%) may have changed",
+  "Citation%(s%) may have changed",
+  "Table widths have changed",
+}
+
+---@type table<string, table>
+local states = {}
+
+---@type (fun(project: NuxifierProject, snapshot: table)) | nil
+local state_listener = nil
+
+local tmp_seq = 0
+local cleanup_augroup_registered = false
+
+---Safely stop and close a libuv timer or handle.
+---@param handle uv.uv_handle_t | nil
+local function close_handle(handle)
+  if not handle then
+    return
+  end
+  if not handle:is_closing() then
+    if handle.stop then
+      pcall(handle.stop, handle)
+    end
+    pcall(handle.close, handle)
+  end
 end
 
----Start a build immediately without debounce (cancelling stale draft runs if active).
----@param project NuxifierProject
----@param req NuxifierBuildRequest
----@param on_done fun(result: NuxifierBuildResult) | nil
-function M.run_now(project, req, on_done)
-  local _, _, _ = project, req, on_done
-  error("nuxifier.compiler.run_now: not implemented yet (see TASKS.md Slice 2)")
+---Normalize a path to a clean absolute path.
+---@param path string
+---@return string
+local function normalize_abs(path)
+  local abs = path
+  if not vim.startswith(abs, "/") then
+    abs = vim.fn.fnamemodify(abs, ":p")
+  end
+  return vim.fs.normalize(abs)
 end
 
----Terminate any running compiler process group and clear pending timers for a project.
----@param project_hash string
----@return boolean cancelled
-function M.cancel(project_hash)
-  local _ = project_hash
-  error("nuxifier.compiler.cancel: not implemented yet (see TASKS.md Slice 2)")
+---Create a directory and any missing ancestors using vim.uv.
+---@param dir string
+---@return boolean ok
+---@return string | nil err
+local function mkdir_p(dir)
+  local norm = normalize_abs(dir)
+  local stat = vim.uv.fs_stat(norm)
+  if stat then
+    if stat.type == "directory" then
+      return true, nil
+    end
+    return false, "path exists and is not a directory: " .. norm
+  end
+
+  local missing = {}
+  local cur = norm
+  while cur and cur ~= "" do
+    local st = vim.uv.fs_stat(cur)
+    if st then
+      if st.type ~= "directory" then
+        return false, "ancestor path is not a directory: " .. cur
+      end
+      break
+    end
+    table.insert(missing, cur)
+    local parent = vim.fs.dirname(cur)
+    if not parent or parent == cur then
+      break
+    end
+    cur = parent
+  end
+
+  for i = #missing, 1, -1 do
+    local ok, err_msg, err_name = vim.uv.fs_mkdir(missing[i], DIR_MODE)
+    if not ok and err_name ~= "EEXIST" then
+      return false, "failed to create directory " .. missing[i] .. ": " .. tostring(err_msg)
+    end
+  end
+
+  return true, nil
 end
 
----Cancel all active builds across all projects (intended for VimLeavePre).
-function M.cancel_all()
-  error("nuxifier.compiler.cancel_all: not implemented yet (see TASKS.md Slice 2)")
+---Strip an unescaped TeX comment (`%...`) from a line.
+---@param line string
+---@return string
+local function strip_tex_comment(line)
+  local i = 1
+  local len = #line
+  while i <= len do
+    local pct = line:find("%", i, true)
+    if not pct then
+      return line
+    end
+    local bs = 0
+    local j = pct - 1
+    while j >= 1 and line:byte(j) == 92 do
+      bs = bs + 1
+      j = j - 1
+    end
+    if bs % 2 == 0 then
+      return line:sub(1, pct - 1)
+    end
+    i = pct + 1
+  end
+  return line
+end
+
+---Build a unique temporary staging path in the same directory as target_path.
+---@param target_path string
+---@return string
+local function make_temp_path(target_path)
+  tmp_seq = tmp_seq + 1
+  local dir = vim.fs.dirname(target_path)
+  local base = vim.fs.basename(target_path)
+  return vim.fs.joinpath(dir, string.format(".%s.nuxifier.tmp.%d.%d", base, vim.fn.getpid(), tmp_seq))
+end
+
+---Derive matching `.synctex.gz` path for a `.pdf` path, if applicable.
+---@param pdf_path string
+---@return string | nil
+local function synctex_path_for(pdf_path)
+  if type(pdf_path) == "string" and pdf_path:lower():sub(-4) == ".pdf" then
+    return pdf_path:sub(1, -5) .. ".synctex.gz"
+  end
+  return nil
+end
+
+---Check whether header/tail bytes satisfy PDF header and trailer invariants.
+---@param head string | nil
+---@param tail string | nil
+---@param path string
+---@return boolean ok
+---@return string | nil err
+local function check_pdf_bytes(head, tail, path)
+  if head ~= PDF_HEADER then
+    return false, "PDF missing %PDF- header: " .. path
+  end
+  if type(tail) ~= "string" or tail:find("%%EOF", 1, true) == nil then
+    return false, "PDF missing %%EOF trailer: " .. path
+  end
+  return true, nil
+end
+
+---Synchronously validate that `path` is a non-empty PDF with `%PDF-` header and `%%EOF` trailer.
+---@param path string
+---@return boolean ok
+---@return string | nil err
+local function validate_pdf_sync(path)
+  if type(path) ~= "string" or path == "" then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: build_pdf must be a non-empty path"
+  end
+
+  local stat = vim.uv.fs_stat(path)
+  if not stat or stat.type ~= "file" then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: PDF file not found: " .. path
+  end
+  if stat.size < 10 then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: PDF file is empty or truncated: " .. path
+  end
+
+  local fd, open_err = vim.uv.fs_open(path, "r", FILE_MODE)
+  if not fd then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: failed to open PDF: " .. tostring(open_err)
+  end
+
+  local head, head_err = vim.uv.fs_read(fd, #PDF_HEADER, 0)
+  local tail_len = math.min(PDF_TAIL_SCAN_BYTES, stat.size)
+  local tail_offset = stat.size - tail_len
+  local tail, tail_err = vim.uv.fs_read(fd, tail_len, tail_offset)
+  vim.uv.fs_close(fd)
+
+  if not head then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: failed to read PDF header: " .. tostring(head_err)
+  end
+  if not tail then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: failed to read PDF trailer: " .. tostring(tail_err)
+  end
+
+  local ok, err = check_pdf_bytes(head, tail, path)
+  if not ok then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: " .. tostring(err)
+  end
+  return true, nil
+end
+
+---Read a full file asynchronously via vim.uv without blocking the UI thread.
+---@param path string
+---@param cb fun(data: string | nil, err: string | nil)
+local function read_file_async(path, cb)
+  vim.uv.fs_open(path, "r", FILE_MODE, function(open_err, fd)
+    if open_err or not fd then
+      vim.schedule(function()
+        cb(nil, tostring(open_err or "failed to open file"))
+      end)
+      return
+    end
+
+    vim.uv.fs_fstat(fd, function(stat_err, stat)
+      if stat_err or not stat or stat.type ~= "file" then
+        vim.uv.fs_close(fd, function()
+          vim.schedule(function()
+            cb(nil, tostring(stat_err or "not a regular file"))
+          end)
+        end)
+        return
+      end
+
+      if stat.size == 0 then
+        vim.uv.fs_close(fd, function()
+          vim.schedule(function()
+            cb("", nil)
+          end)
+        end)
+        return
+      end
+
+      local chunks = {}
+      local offset = 0
+      local total = stat.size
+
+      local function read_next()
+        local to_read = math.min(READ_CHUNK_SIZE, total - offset)
+        if to_read <= 0 then
+          vim.uv.fs_close(fd, function()
+            local content = table.concat(chunks)
+            vim.schedule(function()
+              cb(content, nil)
+            end)
+          end)
+          return
+        end
+
+        vim.uv.fs_read(fd, to_read, offset, function(read_err, chunk)
+          if read_err then
+            vim.uv.fs_close(fd, function()
+              vim.schedule(function()
+                cb(nil, tostring(read_err))
+              end)
+            end)
+            return
+          end
+          if not chunk or #chunk == 0 then
+            vim.uv.fs_close(fd, function()
+              local content = table.concat(chunks)
+              vim.schedule(function()
+                cb(content, nil)
+              end)
+            end)
+            return
+          end
+          table.insert(chunks, chunk)
+          offset = offset + #chunk
+          read_next()
+        end)
+      end
+
+      read_next()
+    end)
+  end)
+end
+
+---Read multiple files asynchronously and return an array of contents (or nil for missing files).
+---@param paths string[]
+---@param cb fun(results: (string | nil)[])
+local function read_files_async(paths, cb)
+  local count = #paths
+  if count == 0 then
+    vim.schedule(function()
+      cb({})
+    end)
+    return
+  end
+
+  local results = {}
+  local remaining = count
+  for idx, p in ipairs(paths) do
+    read_file_async(p, function(data)
+      results[idx] = data
+      remaining = remaining - 1
+      if remaining == 0 then
+        cb(results)
+      end
+    end)
+  end
+end
+
+---Asynchronously validate a PDF's `%PDF-` header and `%%EOF` trailer.
+---@param path string
+---@param cb fun(ok: boolean, err: string | nil)
+local function validate_pdf_async(path, cb)
+  if type(path) ~= "string" or path == "" then
+    vim.schedule(function()
+      cb(false, "build_pdf must be a non-empty path")
+    end)
+    return
+  end
+
+  vim.uv.fs_open(path, "r", FILE_MODE, function(open_err, fd)
+    if open_err or not fd then
+      vim.schedule(function()
+        cb(false, "PDF file not found or unreadable: " .. path)
+      end)
+      return
+    end
+
+    vim.uv.fs_fstat(fd, function(stat_err, stat)
+      if stat_err or not stat or stat.type ~= "file" then
+        vim.uv.fs_close(fd, function()
+          vim.schedule(function()
+            cb(false, "PDF path is not a regular file: " .. path)
+          end)
+        end)
+        return
+      end
+
+      if stat.size < 10 then
+        vim.uv.fs_close(fd, function()
+          vim.schedule(function()
+            cb(false, "PDF file is empty or truncated: " .. path)
+          end)
+        end)
+        return
+      end
+
+      vim.uv.fs_read(fd, #PDF_HEADER, 0, function(head_err, head)
+        if head_err or not head then
+          vim.uv.fs_close(fd, function()
+            vim.schedule(function()
+              cb(false, "failed to read PDF header: " .. tostring(head_err))
+            end)
+          end)
+          return
+        end
+
+        local tail_len = math.min(PDF_TAIL_SCAN_BYTES, stat.size)
+        local tail_offset = stat.size - tail_len
+        vim.uv.fs_read(fd, tail_len, tail_offset, function(tail_err, tail)
+          vim.uv.fs_close(fd, function()
+            vim.schedule(function()
+              if tail_err or not tail then
+                cb(false, "failed to read PDF trailer: " .. tostring(tail_err))
+                return
+              end
+              local ok, err = check_pdf_bytes(head, tail, path)
+              cb(ok, err)
+            end)
+          end)
+        end)
+      end)
+    end)
+  end)
+end
+
+---Asynchronously copy `src` to a same-directory temp file and atomically rename to `dst`.
+---@param src string
+---@param dst string
+---@param cb fun(ok: boolean, err: string | nil)
+local function atomic_copy_rename_async(src, dst, cb)
+  local ok_dir, dir_err = mkdir_p(vim.fs.dirname(dst))
+  if not ok_dir then
+    vim.schedule(function()
+      cb(false, dir_err)
+    end)
+    return
+  end
+
+  local tmp = make_temp_path(dst)
+  vim.uv.fs_copyfile(src, tmp, function(copy_err)
+    if copy_err then
+      vim.uv.fs_unlink(tmp, function()
+        vim.schedule(function()
+          cb(false, "failed to stage " .. dst .. ": " .. tostring(copy_err))
+        end)
+      end)
+      return
+    end
+
+    vim.uv.fs_rename(tmp, dst, function(ren_err)
+      if ren_err then
+        vim.uv.fs_unlink(tmp, function()
+          vim.schedule(function()
+            cb(false, "failed to rename " .. tmp .. " -> " .. dst .. ": " .. tostring(ren_err))
+          end)
+        end)
+        return
+      end
+
+      vim.schedule(function()
+        cb(true, nil)
+      end)
+    end)
+  end)
+end
+
+---Asynchronously validate build_pdf and atomically swap live_pdf, paired synctex.gz, and optional root_pdf.
+---@param build_pdf string
+---@param live_pdf string
+---@param root_pdf string | nil
+---@param cb fun(ok: boolean, err: string | nil)
+local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb)
+  validate_pdf_async(build_pdf, function(ok_val, val_err)
+    if not ok_val then
+      cb(false, val_err)
+      return
+    end
+
+    if type(live_pdf) ~= "string" or live_pdf == "" then
+      cb(false, "live_pdf must be a non-empty path")
+      return
+    end
+
+    local ok_live_dir, live_dir_err = mkdir_p(vim.fs.dirname(live_pdf))
+    if not ok_live_dir then
+      cb(false, live_dir_err)
+      return
+    end
+
+    local tmp_pdf = make_temp_path(live_pdf)
+    local build_synctex = synctex_path_for(build_pdf)
+    local live_synctex = synctex_path_for(live_pdf)
+
+    local function finish_root_sync()
+      if type(root_pdf) ~= "string" or root_pdf == "" then
+        cb(true, nil)
+        return
+      end
+      atomic_copy_rename_async(live_pdf, root_pdf, cb)
+    end
+
+    local function swap_pdf_then_root()
+      vim.uv.fs_rename(tmp_pdf, live_pdf, function(ren_err)
+        if ren_err then
+          vim.uv.fs_unlink(tmp_pdf, function()
+            vim.schedule(function()
+              cb(false, "failed to rename " .. tmp_pdf .. " -> " .. live_pdf .. ": " .. tostring(ren_err))
+            end)
+          end)
+          return
+        end
+        vim.schedule(finish_root_sync)
+      end)
+    end
+
+    -- Stage PDF onto live_pdf's filesystem first so live_synctex is never updated if PDF copy fails.
+    vim.uv.fs_copyfile(build_pdf, tmp_pdf, function(copy_err)
+      if copy_err then
+        vim.uv.fs_unlink(tmp_pdf, function()
+          vim.schedule(function()
+            cb(false, "failed to stage " .. live_pdf .. ": " .. tostring(copy_err))
+          end)
+        end)
+        return
+      end
+
+      if not build_synctex or not live_synctex then
+        swap_pdf_then_root()
+        return
+      end
+
+      vim.uv.fs_stat(build_synctex, function(st_err, st)
+        if st_err or not st or st.type ~= "file" or st.size <= 0 then
+          swap_pdf_then_root()
+          return
+        end
+
+        vim.schedule(function()
+          atomic_copy_rename_async(build_synctex, live_synctex, function(sync_ok, sync_err)
+            if not sync_ok then
+              vim.uv.fs_unlink(tmp_pdf, function()
+                vim.schedule(function()
+                  cb(false, sync_err)
+                end)
+              end)
+              return
+            end
+            swap_pdf_then_root()
+          end)
+        end)
+      end)
+    end)
+  end)
 end
 
 ---Validate build_pdf and atomically swap it into live_pdf (and optionally root_pdf).
@@ -64,16 +542,1301 @@ end
 ---@return boolean ok
 ---@return string | nil err
 function M.stage_and_swap_pdf(build_pdf, live_pdf, root_pdf)
-  local _, _, _ = build_pdf, live_pdf, root_pdf
-  error("nuxifier.compiler.stage_and_swap_pdf: not implemented yet (see TASKS.md Slice 2)")
+  local ok_val, val_err = validate_pdf_sync(build_pdf)
+  if not ok_val then
+    return false, val_err
+  end
+
+  if type(live_pdf) ~= "string" or live_pdf == "" then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: live_pdf must be a non-empty path"
+  end
+
+  local ok_live_dir, live_dir_err = mkdir_p(vim.fs.dirname(live_pdf))
+  if not ok_live_dir then
+    return false, "nuxifier.compiler.stage_and_swap_pdf: " .. tostring(live_dir_err)
+  end
+
+  local tmp_pdf = make_temp_path(live_pdf)
+  local copy_ok, copy_err = vim.uv.fs_copyfile(build_pdf, tmp_pdf)
+  if not copy_ok then
+    pcall(vim.uv.fs_unlink, tmp_pdf)
+    return false, "nuxifier.compiler.stage_and_swap_pdf: failed to stage PDF: " .. tostring(copy_err)
+  end
+
+  -- Swap paired SyncTeX before moving live_pdf into place so viewers see matching coordinates.
+  local build_synctex = synctex_path_for(build_pdf)
+  local live_synctex = synctex_path_for(live_pdf)
+  if build_synctex and live_synctex then
+    local st_sync = vim.uv.fs_stat(build_synctex)
+    if st_sync and st_sync.type == "file" and st_sync.size > 0 then
+      local tmp_sync = make_temp_path(live_synctex)
+      local sc_ok, sc_err = vim.uv.fs_copyfile(build_synctex, tmp_sync)
+      if not sc_ok then
+        pcall(vim.uv.fs_unlink, tmp_sync)
+        pcall(vim.uv.fs_unlink, tmp_pdf)
+        return false, "nuxifier.compiler.stage_and_swap_pdf: failed to stage SyncTeX: " .. tostring(sc_err)
+      end
+      local sr_ok, sr_err = vim.uv.fs_rename(tmp_sync, live_synctex)
+      if not sr_ok then
+        pcall(vim.uv.fs_unlink, tmp_sync)
+        pcall(vim.uv.fs_unlink, tmp_pdf)
+        return false, "nuxifier.compiler.stage_and_swap_pdf: failed to rename SyncTeX: " .. tostring(sr_err)
+      end
+    end
+  end
+
+  local ren_ok, ren_err = vim.uv.fs_rename(tmp_pdf, live_pdf)
+  if not ren_ok then
+    pcall(vim.uv.fs_unlink, tmp_pdf)
+    return false, "nuxifier.compiler.stage_and_swap_pdf: failed to rename live PDF: " .. tostring(ren_err)
+  end
+
+  if type(root_pdf) == "string" and root_pdf ~= "" then
+    local ok_root_dir, root_dir_err = mkdir_p(vim.fs.dirname(root_pdf))
+    if not ok_root_dir then
+      return false, "nuxifier.compiler.stage_and_swap_pdf: " .. tostring(root_dir_err)
+    end
+    local tmp_root = make_temp_path(root_pdf)
+    local rc_ok, rc_err = vim.uv.fs_copyfile(live_pdf, tmp_root)
+    if not rc_ok then
+      pcall(vim.uv.fs_unlink, tmp_root)
+      return false, "nuxifier.compiler.stage_and_swap_pdf: failed to stage root PDF: " .. tostring(rc_err)
+    end
+    local rr_ok, rr_err = vim.uv.fs_rename(tmp_root, root_pdf)
+    if not rr_ok then
+      pcall(vim.uv.fs_unlink, tmp_root)
+      return false, "nuxifier.compiler.stage_and_swap_pdf: failed to rename root PDF: " .. tostring(rr_err)
+    end
+  end
+
+  return true, nil
+end
+
+---Normalize an incoming build request.
+---@param req NuxifierBuildRequest | nil
+---@return NuxifierBuildRequest
+local function normalize_request(req)
+  local src = req or {}
+  local mode = (src.mode == "partial") and "partial" or "full"
+  local trigger = TRIGGER_PRIORITY[src.trigger] and src.trigger or "manual"
+  return {
+    mode = mode,
+    rebuild_preamble = src.rebuild_preamble == true,
+    sync_to_root = src.sync_to_root == true,
+    bufnr = src.bufnr,
+    cursor_line = src.cursor_line,
+    trigger = trigger,
+  }
+end
+
+---Coalesce an incoming request into an existing pending request.
+---@param existing NuxifierBuildRequest | nil
+---@param incoming NuxifierBuildRequest
+---@return NuxifierBuildRequest
+local function coalesce_requests(existing, incoming)
+  local norm_in = normalize_request(incoming)
+  if not existing then
+    return norm_in
+  end
+
+  local mode = (existing.mode == "full" or norm_in.mode == "full") and "full" or "partial"
+  local trigger = (TRIGGER_PRIORITY[norm_in.trigger] >= TRIGGER_PRIORITY[existing.trigger]) and norm_in.trigger
+    or existing.trigger
+
+  return {
+    mode = mode,
+    rebuild_preamble = (existing.rebuild_preamble == true) or (norm_in.rebuild_preamble == true),
+    sync_to_root = (existing.sync_to_root == true) or (norm_in.sync_to_root == true),
+    bufnr = (norm_in.bufnr ~= nil) and norm_in.bufnr or existing.bufnr,
+    cursor_line = (norm_in.cursor_line ~= nil) and norm_in.cursor_line or existing.cursor_line,
+    trigger = trigger,
+  }
+end
+
+---Extract `\include{...}` relative targets from TeX source text.
+---@param text string | nil
+---@return string[]
+local function extract_include_targets(text)
+  if type(text) ~= "string" or text == "" then
+    return {}
+  end
+
+  local seen = {}
+  local targets = {}
+  for line in (text .. "\n"):gmatch("(.-)\n") do
+    local code = strip_tex_comment(line)
+    for raw in code:gmatch("\\include%s*{%s*([^}]+)%s*}") do
+      local trimmed = vim.trim(raw)
+      if trimmed ~= "" and not seen[trimmed] then
+        seen[trimmed] = true
+        table.insert(targets, trimmed)
+      end
+    end
+  end
+  return targets
+end
+
+---Check whether TeX log text contains a rerun warning cue.
+---@param log_text string | nil
+---@return boolean
+local function log_needs_rerun(log_text)
+  if type(log_text) ~= "string" or log_text == "" then
+    return false
+  end
+
+  local normalized = log_text:gsub("\r\n", "\n")
+  local collapsed = normalized:gsub("\n%s+", " ")
+  for _, pat in ipairs(RERUN_PATTERNS) do
+    if normalized:find(pat) or collapsed:find(pat) then
+      return true
+    end
+  end
+  return false
+end
+
+---Resolve a `.bib` resource path preferring ws.src_dir over ws.root_dir.
+---@param ws NuxifierWorkspace
+---@param name string
+---@return string | nil
+local function resolve_bib_resource(ws, name)
+  local trimmed = vim.trim(name)
+  if trimmed == "" then
+    return nil
+  end
+
+  local candidates = {}
+  if vim.startswith(trimmed, "/") then
+    table.insert(candidates, trimmed)
+    if not trimmed:lower():match("%.bib$") then
+      table.insert(candidates, trimmed .. ".bib")
+    end
+  else
+    table.insert(candidates, vim.fs.joinpath(ws.src_dir, trimmed))
+    if not trimmed:lower():match("%.bib$") then
+      table.insert(candidates, vim.fs.joinpath(ws.src_dir, trimmed .. ".bib"))
+    end
+    table.insert(candidates, vim.fs.joinpath(ws.root_dir, trimmed))
+    if not trimmed:lower():match("%.bib$") then
+      table.insert(candidates, vim.fs.joinpath(ws.root_dir, trimmed .. ".bib"))
+    end
+  end
+
+  for _, candidate in ipairs(candidates) do
+    local st = vim.uv.fs_stat(candidate)
+    if st and st.type == "file" then
+      return candidate
+    end
+  end
+  return nil
+end
+
+---Recursively collect bibliography lines (`\bibdata`, `\bibstyle`, `\citation`) from `.aux` files asynchronously.
+---@param build_dir string
+---@param root_aux string
+---@param cb fun(has_bibdata: boolean, bib_lines: string[], bib_names: string[])
+local function collect_bibtex_aux_async(build_dir, root_aux, cb)
+  local visited = {}
+  local bib_lines = {}
+  local bib_name_set = {}
+  local bib_names = {}
+  local has_bibdata = false
+  local queue = { root_aux }
+
+  local function process_next()
+    local next_path = table.remove(queue, 1)
+    if not next_path then
+      table.sort(bib_names)
+      cb(has_bibdata, bib_lines, bib_names)
+      return
+    end
+
+    local norm = normalize_abs(next_path)
+    if visited[norm] then
+      process_next()
+      return
+    end
+    visited[norm] = true
+
+    read_file_async(norm, function(data)
+      if data then
+        for line in (data .. "\n"):gmatch("(.-)\n") do
+          local clean = line:gsub("\r$", "")
+          local sub_aux = clean:match("^\\@input{([^}]+)}")
+          if sub_aux and sub_aux ~= "" then
+            local sub_path = vim.startswith(sub_aux, "/") and sub_aux or vim.fs.joinpath(build_dir, sub_aux)
+            table.insert(queue, sub_path)
+          elseif clean:match("^\\bibdata{") then
+            has_bibdata = true
+            table.insert(bib_lines, clean)
+            local inner = clean:match("^\\bibdata{([^}]*)}")
+            if inner then
+              for entry in inner:gmatch("[^,]+") do
+                local trimmed = vim.trim(entry)
+                if trimmed ~= "" and not bib_name_set[trimmed] then
+                  bib_name_set[trimmed] = true
+                  table.insert(bib_names, trimmed)
+                end
+              end
+            end
+          elseif clean:match("^\\bibstyle{") or clean:match("^\\citation{") then
+            table.insert(bib_lines, clean)
+          end
+        end
+      end
+      process_next()
+    end)
+  end
+
+  process_next()
+end
+
+---Detect bibliography tool and compute a deterministic hash covering `.bcf`/`.aux` and referenced `.bib` files.
+---@param ws NuxifierWorkspace
+---@param project NuxifierProject
+---@param cfg NuxifierConfig
+---@param cb fun(tool: ("biber" | "bibtex" | nil), sig: string | nil, bbl_exists: boolean)
+local function compute_bib_signature_async(ws, project, cfg, cb)
+  local bib_pref = cfg.compiler.bib_tool
+  if bib_pref == "none" then
+    vim.schedule(function()
+      cb(nil, nil, false)
+    end)
+    return
+  end
+
+  local bcf_path = vim.fs.joinpath(ws.build_dir, project.jobname .. ".bcf")
+  local aux_path = vim.fs.joinpath(ws.build_dir, project.jobname .. ".aux")
+  local bbl_path = vim.fs.joinpath(ws.build_dir, project.jobname .. ".bbl")
+
+  local function sha256_chunks(chunks)
+    local encoded = {}
+    for _, chunk in ipairs(chunks) do
+      local safe = tostring(chunk):gsub("%z", "\\x00")
+      table.insert(encoded, string.format("%d:%s", #safe, safe))
+    end
+    return vim.fn.sha256(table.concat(encoded, "|"))
+  end
+
+  local function finish_with_bbl(tool, chunks)
+    local sig = sha256_chunks(chunks)
+    vim.uv.fs_stat(bbl_path, function(st_err, st)
+      local exists = (not st_err) and st ~= nil and st.type == "file"
+      vim.schedule(function()
+        cb(tool, sig, exists)
+      end)
+    end)
+  end
+
+  local function try_bibtex()
+    if bib_pref ~= "auto" and bib_pref ~= "bibtex" then
+      cb(nil, nil, false)
+      return
+    end
+
+    collect_bibtex_aux_async(ws.build_dir, aux_path, function(has_bibdata, bib_lines, bib_names)
+      if not has_bibdata then
+        cb(nil, nil, false)
+        return
+      end
+
+      local resolved_paths = {}
+      local lookup_order = {}
+      for _, name in ipairs(bib_names) do
+        local resolved = resolve_bib_resource(ws, name)
+        table.insert(lookup_order, { name = name, path = resolved })
+        if resolved then
+          table.insert(resolved_paths, resolved)
+        end
+      end
+
+      read_files_async(resolved_paths, function(contents)
+        local by_path = {}
+        for i, p in ipairs(resolved_paths) do
+          by_path[p] = contents[i] or ""
+        end
+        local chunks = { "bibtex", table.concat(bib_lines, "\n") }
+        for _, item in ipairs(lookup_order) do
+          if item.path then
+            table.insert(chunks, item.name)
+            table.insert(chunks, by_path[item.path] or "")
+          else
+            table.insert(chunks, item.name)
+            table.insert(chunks, "<missing>")
+          end
+        end
+        finish_with_bbl("bibtex", chunks)
+      end)
+    end)
+  end
+
+  if bib_pref == "auto" or bib_pref == "biber" then
+    read_file_async(bcf_path, function(bcf_data)
+      if bcf_data and #bcf_data > 0 then
+        local ds_set = {}
+        local ds_names = {}
+        for ds in bcf_data:gmatch("<bcf:datasource[^>]*>([^<]+)</bcf:datasource>") do
+          local trimmed = vim.trim(ds)
+          if trimmed ~= "" and not ds_set[trimmed] then
+            ds_set[trimmed] = true
+            table.insert(ds_names, trimmed)
+          end
+        end
+        table.sort(ds_names)
+
+        local resolved_paths = {}
+        local lookup_order = {}
+        for _, name in ipairs(ds_names) do
+          local resolved = resolve_bib_resource(ws, name)
+          table.insert(lookup_order, { name = name, path = resolved })
+          if resolved then
+            table.insert(resolved_paths, resolved)
+          end
+        end
+
+        read_files_async(resolved_paths, function(contents)
+          local by_path = {}
+          for i, p in ipairs(resolved_paths) do
+            by_path[p] = contents[i] or ""
+          end
+          local chunks = { "biber", bcf_data }
+          for _, item in ipairs(lookup_order) do
+            if item.path then
+              table.insert(chunks, item.name)
+              table.insert(chunks, by_path[item.path] or "")
+            else
+              table.insert(chunks, item.name)
+              table.insert(chunks, "<missing>")
+            end
+          end
+          finish_with_bbl("biber", chunks)
+        end)
+      else
+        try_bibtex()
+      end
+    end)
+  else
+    try_bibtex()
+  end
+end
+
+---Build a safe public snapshot of a project's internal queue state.
+---@param entry table
+---@return table
+local function snapshot_entry(entry)
+  local active_pid = nil
+  if entry.active_run and entry.active_run.current_step and not entry.active_run.current_step.exited then
+    active_pid = entry.active_run.current_step.pid
+  end
+
+  local mode = entry.last_mode
+  if entry.active_run then
+    mode = entry.active_run.req.mode
+  elseif entry.pending_req then
+    mode = entry.pending_req.mode
+  end
+
+  return {
+    state = entry.state,
+    project = vim.deepcopy(entry.project),
+    mode = mode,
+    engine = entry.project.engine,
+    root = entry.project.root_dir,
+    active_pid = active_pid,
+    active_pgid = active_pid,
+    has_active_run = entry.active_run ~= nil,
+    has_timer = entry.timer ~= nil,
+    pending_req = entry.pending_req and vim.deepcopy(entry.pending_req) or nil,
+    last_duration_ms = entry.last_duration_ms,
+    last_result = entry.last_result and vim.deepcopy(entry.last_result) or nil,
+    run_count = entry.run_count,
+    engine_invocations = entry.engine_invocations,
+    bib_invocations = entry.bib_invocations,
+    bib_tool = entry.bib_tool_used,
+    bib_hash = entry.bib_hash,
+  }
+end
+
+---Notify the registered status listener (if any) about a state update.
+---@param entry table
+local function notify_state_change(entry)
+  if states[entry.project.project_hash] ~= entry then
+    return
+  end
+  if type(state_listener) == "function" then
+    pcall(state_listener, entry.project, snapshot_entry(entry))
+  end
+end
+
+---Get or create a queue state record for a project.
+---@param project NuxifierProject
+---@return table
+local function ensure_entry(project)
+  if type(project) ~= "table" or type(project.project_hash) ~= "string" or project.project_hash == "" then
+    error("nuxifier.compiler: invalid project (missing project_hash)", 2)
+  end
+
+  local entry = states[project.project_hash]
+  if not entry then
+    entry = {
+      project = vim.deepcopy(project),
+      state = "idle",
+      timer = nil,
+      active_run = nil,
+      pending_req = nil,
+      pending_callbacks = {},
+      ws = nil,
+      last_result = nil,
+      last_duration_ms = nil,
+      last_mode = "full",
+      bib_hash = nil,
+      bib_tool_used = nil,
+      has_completed_full_build = false,
+      run_count = 0,
+      engine_invocations = 0,
+      bib_invocations = 0,
+      seq = 0,
+    }
+    states[project.project_hash] = entry
+  else
+    entry.project = vim.deepcopy(project)
+  end
+  return entry
+end
+
+---Construct a NuxifierBuildResult record.
+---@param project NuxifierProject
+---@param req NuxifierBuildRequest
+---@param opts table
+---@return NuxifierBuildResult
+local function make_result(project, req, opts)
+  return {
+    ok = opts.ok == true,
+    mode = req.mode,
+    engine = project.engine,
+    used_fmt = opts.used_fmt == true,
+    pdf_updated = opts.pdf_updated == true,
+    live_pdf = opts.live_pdf,
+    live_synctex = opts.live_synctex,
+    log_path = opts.log_path,
+    duration_ms = opts.duration_ms or 0,
+    exit_code = opts.exit_code ~= nil and opts.exit_code or -1,
+    cancelled = opts.cancelled == true,
+    line_offset = opts.line_offset or 0,
+    source_override = opts.source_override,
+  }
+end
+
+---Send SIGTERM to a detached process group, escalating to SIGKILL after cancel_grace_ms.
+---@param step table
+---@param grace_ms integer
+local function kill_step_process_group(step, grace_ms)
+  if not step or step.exited or step.kill_initiated then
+    return
+  end
+  step.kill_initiated = true
+  close_handle(step.timeout_timer)
+  step.timeout_timer = nil
+
+  local pid = step.pid
+  if type(pid) ~= "number" or pid <= 1 then
+    return
+  end
+
+  local ok_term, _, err_name = vim.uv.kill(-pid, "sigterm")
+  if not ok_term and err_name == "ESRCH" then
+    pcall(vim.uv.kill, pid, "sigterm")
+  end
+
+  if grace_ms <= 0 then
+    if not step.exited then
+      local ok_kill, _, kerr = vim.uv.kill(-pid, "sigkill")
+      if not ok_kill and kerr == "ESRCH" then
+        pcall(vim.uv.kill, pid, "sigkill")
+      end
+    end
+    return
+  end
+
+  local gtimer = vim.uv.new_timer()
+  if not gtimer then
+    return
+  end
+  step.grace_timer = gtimer
+  gtimer:start(grace_ms, 0, function()
+    close_handle(gtimer)
+    if step.grace_timer == gtimer then
+      step.grace_timer = nil
+    end
+    if not step.exited and type(step.pid) == "number" and step.pid > 1 then
+      local ok_kill, _, kerr = vim.uv.kill(-step.pid, "sigkill")
+      if not ok_kill and kerr == "ESRCH" then
+        pcall(vim.uv.kill, step.pid, "sigkill")
+      end
+    end
+  end)
+end
+
+---Spawn a single detached subprocess step inside an active build run.
+---@param run table
+---@param cmd string[]
+---@param opts { cwd: string, env: table<string, string>, timeout_ms: integer }
+---@param on_step_done fun(step_res: table)
+local function spawn_step(run, cmd, opts, on_step_done)
+  if run.cancelled then
+    vim.schedule(function()
+      on_step_done({
+        code = -1,
+        signal = 0,
+        stdout = "",
+        stderr = "",
+        cancelled = true,
+        timed_out = false,
+      })
+    end)
+    return
+  end
+
+  if vim.fn.executable(cmd[1]) ~= 1 then
+    vim.schedule(function()
+      on_step_done({
+        code = 127,
+        signal = 0,
+        stdout = "",
+        stderr = "executable not found: " .. tostring(cmd[1]),
+        cancelled = false,
+        timed_out = false,
+      })
+    end)
+    return
+  end
+
+  local grace_ms = run.cfg.compiler.cancel_grace_ms or 150
+  local step = {
+    pid = nil,
+    exited = false,
+    kill_initiated = false,
+    timed_out = false,
+    proc = nil,
+    grace_timer = nil,
+    timeout_timer = nil,
+  }
+  step.kill = function()
+    kill_step_process_group(step, grace_ms)
+  end
+  run.current_step = step
+
+  local ok_spawn, proc_or_err = pcall(vim.system, cmd, {
+    cwd = opts.cwd,
+    env = opts.env,
+    text = true,
+    detach = true,
+  }, function(res)
+    -- Stop timers synchronously in the libuv callback before scheduling to prevent PID reuse races.
+    step.exited = true
+    close_handle(step.grace_timer)
+    step.grace_timer = nil
+    close_handle(step.timeout_timer)
+    step.timeout_timer = nil
+
+    vim.schedule(function()
+      if run.current_step == step then
+        run.current_step = nil
+      end
+      on_step_done({
+        code = res.code ~= nil and res.code or -1,
+        signal = res.signal or 0,
+        stdout = res.stdout or "",
+        stderr = res.stderr or "",
+        cancelled = run.cancelled,
+        timed_out = step.timed_out,
+      })
+    end)
+  end)
+
+  if not ok_spawn then
+    step.exited = true
+    if run.current_step == step then
+      run.current_step = nil
+    end
+    vim.schedule(function()
+      on_step_done({
+        code = -1,
+        signal = 0,
+        stdout = "",
+        stderr = tostring(proc_or_err),
+        cancelled = run.cancelled,
+        timed_out = false,
+      })
+    end)
+    return
+  end
+
+  step.proc = proc_or_err
+  step.pid = proc_or_err.pid
+
+  local timeout_ms = opts.timeout_ms
+  if type(timeout_ms) == "number" and timeout_ms > 0 then
+    local ttimer = vim.uv.new_timer()
+    if ttimer then
+      step.timeout_timer = ttimer
+      ttimer:start(timeout_ms, 0, function()
+        close_handle(ttimer)
+        if step.timeout_timer == ttimer then
+          step.timeout_timer = nil
+        end
+        if not step.exited then
+          step.timed_out = true
+          step.kill()
+        end
+      end)
+    end
+  end
+
+  if run.cancelled and not step.exited then
+    step.kill()
+  end
+end
+
+---Build TeX engine argument vector.
+---@param run table
+---@return string[]
+local function build_engine_cmd(run)
+  local cmd = { run.project.engine }
+  local has_shell_escape = false
+  for _, arg in ipairs(run.cfg.compiler.extra_args or {}) do
+    if arg == "-shell-escape" or arg == "--shell-escape" then
+      has_shell_escape = true
+    end
+    table.insert(cmd, arg)
+  end
+  if run.cfg.compiler.shell_escape and not has_shell_escape then
+    table.insert(cmd, "-shell-escape")
+  end
+  table.insert(cmd, "-jobname=" .. run.jobname)
+  table.insert(cmd, "-output-directory=" .. run.ws.build_dir)
+  table.insert(cmd, run.tex_input)
+  return cmd
+end
+
+local start_pending_run
+
+---Complete an active run, update state, invoke callbacks, and start queued work if ready.
+---@param entry table
+---@param run table
+---@param outcome { ok: boolean, cancelled: boolean, exit_code: integer, pdf_updated: boolean }
+local function finish_run(entry, run, outcome)
+  if run.finished then
+    return
+  end
+  run.finished = true
+
+  if run.current_step then
+    close_handle(run.current_step.grace_timer)
+    run.current_step.grace_timer = nil
+    close_handle(run.current_step.timeout_timer)
+    run.current_step.timeout_timer = nil
+    run.current_step = nil
+  end
+
+  local duration_ms = (vim.uv.hrtime() - run.t0) / 1e6
+  local live_pdf = (run.live_pdf and vim.uv.fs_stat(run.live_pdf) ~= nil) and run.live_pdf or nil
+  local live_synctex = (run.live_synctex and vim.uv.fs_stat(run.live_synctex) ~= nil) and run.live_synctex or nil
+  local log_path = (run.log_path and vim.uv.fs_stat(run.log_path) ~= nil) and run.log_path or nil
+
+  local result = make_result(run.project, run.req, {
+    ok = outcome.ok,
+    used_fmt = false,
+    pdf_updated = outcome.pdf_updated,
+    live_pdf = live_pdf,
+    live_synctex = live_synctex,
+    log_path = log_path,
+    duration_ms = duration_ms,
+    exit_code = outcome.exit_code,
+    cancelled = outcome.cancelled,
+    line_offset = 0,
+    source_override = nil,
+  })
+
+  if entry.active_run == run then
+    entry.active_run = nil
+  end
+
+  entry.last_result = result
+  if not outcome.cancelled then
+    entry.last_duration_ms = duration_ms
+  end
+
+  if entry.pending_req then
+    if entry.timer then
+      entry.state = "debouncing"
+    else
+      entry.state = "compiling"
+    end
+  elseif outcome.cancelled or outcome.ok then
+    entry.state = "idle"
+  else
+    entry.state = "error"
+  end
+
+  notify_state_change(entry)
+
+  local cb_err = nil
+  for _, cb in ipairs(run.callbacks) do
+    local ok_cb, err_cb = pcall(cb, result)
+    if not ok_cb and not cb_err then
+      cb_err = err_cb
+    end
+  end
+
+  if not entry.active_run and entry.pending_req and not entry.timer then
+    start_pending_run(entry)
+  end
+
+  if cb_err then
+    error(cb_err, 0)
+  end
+end
+
+---Launch an async build pipeline for `entry`.
+---@param entry table
+---@param req NuxifierBuildRequest
+---@param callbacks (fun(result: NuxifierBuildResult))[]
+local function start_run(entry, req, callbacks)
+  entry.run_count = entry.run_count + 1
+  entry.seq = entry.seq + 1
+
+  local cfg = config.get()
+  local project = vim.deepcopy(entry.project)
+  local run = {
+    id = entry.seq,
+    project = project,
+    req = req,
+    cfg = cfg,
+    callbacks = callbacks,
+    cancelled = false,
+    finished = false,
+    t0 = vim.uv.hrtime(),
+    current_step = nil,
+    ws = nil,
+    env = nil,
+    jobname = project.jobname,
+    tex_input = project.main_tex,
+    build_pdf = nil,
+    live_pdf = nil,
+    live_synctex = nil,
+    log_path = nil,
+    root_pdf = nil,
+    reruns_done = 0,
+    bib_runs_done = 0,
+    last_exit_code = 0,
+  }
+
+  entry.active_run = run
+  entry.state = "compiling"
+  entry.last_mode = req.mode
+  notify_state_change(entry)
+
+  local ws, ws_err = shadow.ensure(project, cfg)
+  if not ws then
+    vim.schedule(function()
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = run.cancelled,
+        exit_code = -1,
+        pdf_updated = false,
+      })
+    end)
+    local _ = ws_err
+    return
+  end
+
+  -- Preserve previously tracked shadowed files so sync_buffers removes stale shadows on save/delete.
+  if entry.ws and entry.ws.base_dir == ws.base_dir then
+    ws.shadowed_files = entry.ws.shadowed_files or {}
+  end
+
+  local _, sync_err = shadow.sync_buffers(ws)
+  if sync_err then
+    vim.schedule(function()
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = run.cancelled,
+        exit_code = -1,
+        pdf_updated = false,
+      })
+    end)
+    return
+  end
+
+  entry.ws = ws
+  run.ws = ws
+  run.env = shadow.build_env(ws)
+  run.tex_input = ws.shadowed_files[project.main_tex] or project.main_tex
+  run.build_pdf = vim.fs.joinpath(ws.build_dir, run.jobname .. ".pdf")
+  run.live_pdf = vim.fs.joinpath(ws.live_dir, run.jobname .. ".pdf")
+  run.live_synctex = vim.fs.joinpath(ws.live_dir, run.jobname .. ".synctex.gz")
+  run.log_path = vim.fs.joinpath(ws.build_dir, run.jobname .. ".log")
+  run.root_pdf = (req.mode == "full" and req.sync_to_root == true)
+      and vim.fs.joinpath(project.root_dir, run.jobname .. ".pdf")
+    or nil
+
+  local function promote_pdf()
+    if run.cancelled then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = true,
+        exit_code = -1,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    stage_and_swap_pdf_async(run.build_pdf, run.live_pdf, run.root_pdf, function(ok_swap)
+      if run.cancelled then
+        finish_run(entry, run, {
+          ok = false,
+          cancelled = true,
+          exit_code = -1,
+          pdf_updated = false,
+        })
+        return
+      end
+
+      if not ok_swap then
+        finish_run(entry, run, {
+          ok = false,
+          cancelled = false,
+          exit_code = (run.last_exit_code ~= 0) and run.last_exit_code or 1,
+          pdf_updated = false,
+        })
+        return
+      end
+
+      if req.mode == "full" then
+        entry.has_completed_full_build = true
+      end
+
+      finish_run(entry, run, {
+        ok = true,
+        cancelled = false,
+        exit_code = 0,
+        pdf_updated = true,
+      })
+    end)
+  end
+
+  local run_engine_pass
+
+  local function check_reruns_then_promote()
+    if run.cancelled then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = true,
+        exit_code = -1,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    if run.reruns_done >= run.cfg.compiler.max_reruns then
+      promote_pdf()
+      return
+    end
+
+    read_file_async(run.log_path, function(log_text)
+      if run.cancelled then
+        finish_run(entry, run, {
+          ok = false,
+          cancelled = true,
+          exit_code = -1,
+          pdf_updated = false,
+        })
+        return
+      end
+
+      if log_text and log_needs_rerun(log_text) then
+        run.reruns_done = run.reruns_done + 1
+        run_engine_pass()
+      else
+        promote_pdf()
+      end
+    end)
+  end
+
+  local function after_engine_pass(step_res)
+    if run.cancelled or step_res.cancelled then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = true,
+        exit_code = step_res.code,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    if step_res.timed_out then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = false,
+        exit_code = 124,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    run.last_exit_code = step_res.code
+    if step_res.code ~= 0 then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = false,
+        exit_code = step_res.code,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    -- Multi-pass bibliography and rerun pipeline applies on full builds (or first edit build).
+    local allow_multipass = (req.mode == "full")
+      and (req.trigger ~= "edit" or not entry.has_completed_full_build)
+    if not allow_multipass then
+      promote_pdf()
+      return
+    end
+
+    compute_bib_signature_async(ws, project, run.cfg, function(bib_tool, bib_sig, bbl_exists)
+      if run.cancelled then
+        finish_run(entry, run, {
+          ok = false,
+          cancelled = true,
+          exit_code = -1,
+          pdf_updated = false,
+        })
+        return
+      end
+
+      local need_bib = bib_tool ~= nil
+        and bib_sig ~= nil
+        and run.bib_runs_done < 2
+        and run.reruns_done < run.cfg.compiler.max_reruns
+        and (bib_sig ~= entry.bib_hash or bib_tool ~= entry.bib_tool_used or not bbl_exists)
+
+      if not need_bib then
+        check_reruns_then_promote()
+        return
+      end
+
+      entry.bib_invocations = entry.bib_invocations + 1
+      run.bib_runs_done = run.bib_runs_done + 1
+
+      local bib_cmd
+      if bib_tool == "biber" then
+        bib_cmd = { "biber", "--output-directory", ws.build_dir, run.jobname }
+      else
+        bib_cmd = { "bibtex", run.jobname }
+      end
+
+      spawn_step(run, bib_cmd, {
+        cwd = ws.build_dir,
+        env = run.env,
+        timeout_ms = run.cfg.compiler.timeout_ms,
+      }, function(bib_res)
+        if run.cancelled or bib_res.cancelled then
+          finish_run(entry, run, {
+            ok = false,
+            cancelled = true,
+            exit_code = bib_res.code,
+            pdf_updated = false,
+          })
+          return
+        end
+
+        if bib_res.timed_out then
+          finish_run(entry, run, {
+            ok = false,
+            cancelled = false,
+            exit_code = 124,
+            pdf_updated = false,
+          })
+          return
+        end
+
+        local bib_ok = (bib_tool == "biber" and bib_res.code == 0)
+          or (bib_tool == "bibtex" and (bib_res.code == 0 or bib_res.code == 1))
+
+        if not bib_ok then
+          finish_run(entry, run, {
+            ok = false,
+            cancelled = false,
+            exit_code = bib_res.code,
+            pdf_updated = false,
+          })
+          return
+        end
+
+        entry.bib_hash = bib_sig
+        entry.bib_tool_used = bib_tool
+        run.reruns_done = run.reruns_done + 1
+        run_engine_pass()
+      end)
+    end)
+  end
+
+  run_engine_pass = function()
+    if run.cancelled then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = true,
+        exit_code = -1,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    entry.engine_invocations = entry.engine_invocations + 1
+    local cmd = build_engine_cmd(run)
+    spawn_step(run, cmd, {
+      cwd = ws.build_dir,
+      env = run.env,
+      timeout_ms = run.cfg.compiler.timeout_ms,
+    }, after_engine_pass)
+  end
+
+  -- Ensure \include subdirectories exist under ws.build_dir without blocking the UI thread.
+  read_file_async(run.tex_input, function(tex_content)
+    if run.cancelled then
+      finish_run(entry, run, {
+        ok = false,
+        cancelled = true,
+        exit_code = -1,
+        pdf_updated = false,
+      })
+      return
+    end
+
+    local include_targets = extract_include_targets(tex_content)
+    if #include_targets > 0 then
+      shadow.ensure_include_dirs(ws, include_targets)
+    end
+
+    run_engine_pass()
+  end)
+end
+
+---Pop and start the coalesced pending request on `entry`.
+---@param entry table
+start_pending_run = function(entry)
+  if entry.active_run or not entry.pending_req then
+    return
+  end
+  local req = entry.pending_req
+  local callbacks = entry.pending_callbacks
+  entry.pending_req = nil
+  entry.pending_callbacks = {}
+  start_run(entry, req, callbacks)
+end
+
+---Cancel the active run if it is a stale draft build (`trigger == "edit"`).
+---@param entry table
+local function cancel_stale_draft_if_active(entry)
+  local active = entry.active_run
+  if active and not active.cancelled and active.req.trigger == "edit" then
+    active.cancelled = true
+    if active.current_step and not active.current_step.exited then
+      active.current_step.kill()
+    end
+  end
+end
+
+---Ensure VimLeavePre cleans up any active child process groups on Neovim exit.
+local function register_vim_leave_cleanup()
+  if cleanup_augroup_registered then
+    return
+  end
+  cleanup_augroup_registered = true
+  local group = vim.api.nvim_create_augroup("nuxifier_compiler_cleanup", { clear = true })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      M.cancel_all()
+    end,
+  })
+end
+
+---Register a listener notified whenever a project's compiler state transitions.
+---@param listener (fun(project: NuxifierProject, snapshot: table)) | nil
+function M.set_state_listener(listener)
+  state_listener = listener
+end
+
+---Schedule a debounced single-flight build for a project, coalescing rapid triggers.
+---@param project NuxifierProject
+---@param req NuxifierBuildRequest
+---@param on_done fun(result: NuxifierBuildResult) | nil
+function M.schedule(project, req, on_done)
+  register_vim_leave_cleanup()
+  local entry = ensure_entry(project)
+  local cfg = config.get()
+
+  entry.pending_req = coalesce_requests(entry.pending_req, req)
+  if type(on_done) == "function" then
+    table.insert(entry.pending_callbacks, on_done)
+  end
+
+  if entry.timer then
+    close_handle(entry.timer)
+    entry.timer = nil
+  end
+
+  local timer = vim.uv.new_timer()
+  entry.timer = timer
+
+  if entry.active_run then
+    cancel_stale_draft_if_active(entry)
+  else
+    entry.state = "debouncing"
+    entry.last_mode = entry.pending_req.mode
+    notify_state_change(entry)
+  end
+
+  local delay_ms = math.max(0, cfg.debounce_ms or 0)
+  timer:start(delay_ms, 0, function()
+    close_handle(timer)
+    vim.schedule(function()
+      if entry.timer ~= timer then
+        return
+      end
+      entry.timer = nil
+      if not entry.active_run and entry.pending_req then
+        start_pending_run(entry)
+      end
+    end)
+  end)
+end
+
+---Start a build immediately without debounce (cancelling stale draft runs if active).
+---@param project NuxifierProject
+---@param req NuxifierBuildRequest
+---@param on_done fun(result: NuxifierBuildResult) | nil
+function M.run_now(project, req, on_done)
+  register_vim_leave_cleanup()
+  local entry = ensure_entry(project)
+
+  if entry.timer then
+    close_handle(entry.timer)
+    entry.timer = nil
+  end
+
+  entry.pending_req = coalesce_requests(entry.pending_req, req)
+  if type(on_done) == "function" then
+    table.insert(entry.pending_callbacks, on_done)
+  end
+
+  if entry.active_run then
+    cancel_stale_draft_if_active(entry)
+    return
+  end
+
+  start_pending_run(entry)
+end
+
+---Terminate any running compiler process group and clear pending timers for a project.
+---@param project_hash string
+---@return boolean cancelled
+function M.cancel(project_hash)
+  local entry = states[project_hash]
+  if not entry then
+    return false
+  end
+
+  local did_cancel = false
+
+  if entry.timer then
+    close_handle(entry.timer)
+    entry.timer = nil
+    did_cancel = true
+  end
+
+  local pending_req = entry.pending_req
+  local pending_cbs = entry.pending_callbacks
+  if pending_req then
+    entry.pending_req = nil
+    entry.pending_callbacks = {}
+    did_cancel = true
+  end
+
+  local active = entry.active_run
+  if active and not active.cancelled then
+    active.cancelled = true
+    did_cancel = true
+    if active.current_step and not active.current_step.exited then
+      active.current_step.kill()
+    end
+  end
+
+  if not active and did_cancel then
+    entry.state = "idle"
+    notify_state_change(entry)
+  end
+
+  if pending_req and #pending_cbs > 0 then
+    local cancelled_res = make_result(entry.project, pending_req, {
+      ok = false,
+      used_fmt = false,
+      pdf_updated = false,
+      live_pdf = nil,
+      live_synctex = nil,
+      log_path = nil,
+      duration_ms = 0,
+      exit_code = -1,
+      cancelled = true,
+    })
+    for _, cb in ipairs(pending_cbs) do
+      pcall(cb, cancelled_res)
+    end
+  end
+
+  return did_cancel
+end
+
+---Cancel all active builds across all projects (intended for VimLeavePre).
+function M.cancel_all()
+  local hashes = {}
+  for hash in pairs(states) do
+    table.insert(hashes, hash)
+  end
+  for _, hash in ipairs(hashes) do
+    M.cancel(hash)
+  end
 end
 
 ---Return internal queue state for a project (used by status() and tests).
 ---@param project_hash string
 ---@return table | nil
 function M.get_state(project_hash)
-  local _ = project_hash
-  error("nuxifier.compiler.get_state: not implemented yet (see TASKS.md Slice 2)")
+  local entry = states[project_hash]
+  if not entry then
+    return nil
+  end
+  return snapshot_entry(entry)
+end
+
+---Return snapshots for all tracked projects (used by init.status()).
+---@return table<string, table>
+function M.list_states()
+  local result = {}
+  for hash, entry in pairs(states) do
+    result[hash] = snapshot_entry(entry)
+  end
+  return result
+end
+
+---Reset all compiler queue state and cancel active jobs (intended for tests).
+function M.reset()
+  M.cancel_all()
+  states = {}
+  if type(state_listener) == "function" then
+    pcall(state_listener, nil, nil)
+  end
 end
 
 return M
