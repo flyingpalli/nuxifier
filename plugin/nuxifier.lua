@@ -52,3 +52,24 @@ for name, spec in pairs(commands) do
     require("nuxifier")[spec.fn]()
   end, { desc = spec.desc })
 end
+
+-- Lazy filetype bootstrap: does not load the full plugin until setup() has configured
+-- auto_start or optional shortcuts.
+local bootstrap_group = vim.api.nvim_create_augroup("nuxifier_bootstrap", { clear = true })
+vim.api.nvim_create_autocmd("FileType", {
+  group = bootstrap_group,
+  pattern = { "tex", "plaintex", "latex" },
+  desc = "Nuxifier lazy auto-start and optional shortcuts bootstrap",
+  callback = function(ev)
+    local ok_cfg, cfg_mod = pcall(require, "nuxifier.config")
+    if not ok_cfg or not cfg_mod.is_configured() then
+      return
+    end
+    local cfg = cfg_mod.get()
+    if cfg.auto_start then
+      require("nuxifier").start(ev.buf)
+    elseif cfg.shortcuts.enabled then
+      require("nuxifier.shortcuts").attach(ev.buf, cfg)
+    end
+  end,
+})

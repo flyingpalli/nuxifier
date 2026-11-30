@@ -7,6 +7,7 @@ local parser = require("nuxifier.parser")
 local preamble = require("nuxifier.preamble")
 local root = require("nuxifier.root")
 local shadow = require("nuxifier.shadow")
+local shortcuts = require("nuxifier.shortcuts")
 local synctex = require("nuxifier.synctex")
 local viewer = require("nuxifier.viewer")
 
@@ -27,7 +28,34 @@ local orig_vim_system = vim.system
 ---@field warnings integer
 ---@field partial_enabled boolean
 
+---@class NuxifierLiveSession
+---@field project NuxifierProject
+---@field augroup integer
+---@field augroup_name string
+---@field buffers table<integer, boolean>
+
 local M = {}
+
+---@type table<string, NuxifierLiveSession>
+local active_projects = {}
+
+---@type table<string, boolean>
+local TEX_FILETYPES = {
+  tex = true,
+  plaintex = true,
+  latex = true,
+}
+
+---@type table<string, boolean>
+local PROJECT_FILE_EXTS = {
+  [".tex"] = true,
+  [".ltx"] = true,
+  [".sty"] = true,
+  [".cls"] = true,
+  [".bib"] = true,
+  [".tikz"] = true,
+  [".pgf"] = true,
+}
 
 ---@type table<string, NuxifierStatus>
 local project_status = {}
@@ -131,6 +159,7 @@ local function ensure_project_status(project, cfg)
   end
   st.engine = project.engine
   st.root = project.root_dir
+  st.active = active_projects[hash] ~= nil
   project_meta[hash] = vim.deepcopy(project)
   return st
 end
@@ -344,6 +373,11 @@ end
 
 compiler.set_state_listener(function(project, snap)
   if not project or not snap then
+    for _, session in pairs(active_projects) do
+      pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
+    end
+    active_projects = {}
+    shortcuts.reset()
     project_status = {}
     project_meta = {}
     project_diagnostics = {}
@@ -361,6 +395,247 @@ compiler.set_state_listener(function(project, snap)
   maybe_handle_build_completion(project, snap)
 end)
 
+---Resolve the 1-indexed cursor line for a buffer from an active window, if visible.
+---@param bufnr integer
+---@return integer | nil
+local function get_buffer_cursor_line(bufnr)
+  local cur_win = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_is_valid(cur_win) and vim.api.nvim_win_get_buf(cur_win) == bufnr then
+    return vim.api.nvim_win_get_cursor(cur_win)[1]
+  end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+      return vim.api.nvim_win_get_cursor(win)[1]
+    end
+  end
+  return nil
+end
+
+---Check whether `bufnr` is a TeX buffer by filetype or file extension.
+---@param bufnr integer
+---@return boolean
+local function is_tex_buffer(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  local ft = vim.bo[bufnr].filetype
+  if TEX_FILETYPES[ft] then
+    return true
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name ~= "" then
+    local lower = name:lower()
+    if vim.endswith(lower, ".tex") or vim.endswith(lower, ".ltx") then
+      return true
+    end
+  end
+  return false
+end
+
+---Check whether a loaded buffer belongs to `project` and should trigger live rebuilds.
+---@param bufnr integer
+---@param project NuxifierProject
+---@param cfg NuxifierConfig
+---@return boolean
+local function is_project_source_buffer(bufnr, project, cfg)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return false
+  end
+  if vim.bo[bufnr].buftype ~= "" then
+    return false
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" or not is_path_under(project.root_dir, name) then
+    return false
+  end
+
+  local ft = vim.bo[bufnr].filetype
+  local ext = name:lower():match("(%.[^./\\]+)$") or ""
+  if not TEX_FILETYPES[ft] and ft ~= "bib" and not PROJECT_FILE_EXTS[ext] then
+    return false
+  end
+
+  if is_tex_buffer(bufnr) then
+    local detected = root.detect(bufnr, cfg)
+    if detected and detected.project_hash ~= project.project_hash then
+      return false
+    end
+  end
+
+  return true
+end
+
+---Stop an active project session by hash, clearing its autocmds, timers, and active builds.
+---@param hash string
+---@return boolean was_active
+local function stop_project(hash)
+  local session = active_projects[hash]
+  local was_active = session ~= nil
+  if session then
+    active_projects[hash] = nil
+    pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
+    local cur_cfg = config.get()
+    if not cur_cfg.shortcuts.enabled then
+      for b in pairs(session.buffers) do
+        shortcuts.detach(b)
+      end
+    end
+  end
+
+  compiler.cancel(hash)
+
+  -- Intentionally clear viewer-opened state on stop so restarting live mode can reopen
+  -- a viewer that was closed while stopped; adapter.is_running() still avoids duplicate
+  -- viewer windows if the viewer remained open.
+  project_viewer_opened[hash] = nil
+  project_viewer_opening[hash] = nil
+
+  if project_status[hash] then
+    project_status[hash].active = false
+    local snap = compiler.get_state(hash)
+    if not snap or (not snap.has_active_run and not snap.has_timer) then
+      if project_status[hash].state == "debouncing" then
+        project_status[hash].state = "idle"
+      end
+    end
+  end
+
+  return was_active
+end
+
+---Attach project-scoped buffer autocmds and optional shortcuts to `bufnr`.
+---@param session NuxifierLiveSession
+---@param bufnr integer
+---@param cfg NuxifierConfig
+local function attach_buffer_to_session(session, bufnr, cfg)
+  if not vim.api.nvim_buf_is_valid(bufnr) or session.buffers[bufnr] then
+    return
+  end
+  session.buffers[bufnr] = true
+
+  local hash = session.project.project_hash
+  local augroup = session.augroup
+
+  local edit_events = { "TextChanged" }
+  if cfg.diagnostics.update_in_insert then
+    table.insert(edit_events, "TextChangedI")
+  end
+
+  vim.api.nvim_create_autocmd(edit_events, {
+    group = augroup,
+    buffer = bufnr,
+    desc = "Nuxifier: schedule debounced build on edit",
+    callback = function(ev)
+      local live = active_projects[hash]
+      if not live or not vim.api.nvim_buf_is_valid(ev.buf) then
+        return
+      end
+      local cur_cfg = config.get()
+      local partial_on = resolve_partial_enabled(hash, cur_cfg)
+      ---@type NuxifierBuildRequest
+      local req = {
+        mode = partial_on and "partial" or "full",
+        rebuild_preamble = false,
+        sync_to_root = false,
+        bufnr = ev.buf,
+        cursor_line = get_buffer_cursor_line(ev.buf),
+        trigger = "edit",
+      }
+      compiler.schedule(live.project, req)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = augroup,
+    buffer = bufnr,
+    desc = "Nuxifier: trigger build on save",
+    callback = function(ev)
+      local live = active_projects[hash]
+      if not live or not vim.api.nvim_buf_is_valid(ev.buf) then
+        return
+      end
+      local cur_cfg = config.get()
+      local partial_on = resolve_partial_enabled(hash, cur_cfg)
+      local use_full = (cur_cfg.partial.full_build_on_save == true) or (not partial_on)
+      ---@type NuxifierBuildRequest
+      local req = {
+        mode = use_full and "full" or "partial",
+        rebuild_preamble = false,
+        sync_to_root = use_full and (cur_cfg.compiler.sync_pdf_to_root == true) or false,
+        bufnr = ev.buf,
+        cursor_line = get_buffer_cursor_line(ev.buf),
+        trigger = "save",
+      }
+      compiler.run_now(live.project, req)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = augroup,
+    buffer = bufnr,
+    desc = "Nuxifier: detach unloaded buffer from live session",
+    callback = function(ev)
+      local live = active_projects[hash]
+      if not live then
+        return
+      end
+      live.buffers[ev.buf] = nil
+      shortcuts.detach(ev.buf)
+      pcall(vim.api.nvim_clear_autocmds, { group = live.augroup, buffer = ev.buf })
+
+      local remaining = 0
+      for b in pairs(live.buffers) do
+        if b ~= ev.buf and vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_is_loaded(b) then
+          remaining = remaining + 1
+        else
+          live.buffers[b] = nil
+        end
+      end
+
+      if remaining == 0 then
+        stop_project(hash)
+      end
+    end,
+  })
+
+  if cfg.shortcuts.enabled and is_tex_buffer(bufnr) then
+    shortcuts.attach(bufnr, cfg)
+  end
+end
+
+---Ensure the lazy FileType bootstrap autocmd exists (idempotent with plugin/nuxifier.lua).
+local function ensure_bootstrap_autocmd()
+  local bootstrap_group = vim.api.nvim_create_augroup("nuxifier_bootstrap", { clear = true })
+  vim.api.nvim_create_autocmd("FileType", {
+    group = bootstrap_group,
+    pattern = { "tex", "plaintex", "latex" },
+    desc = "Nuxifier lazy auto-start and optional shortcuts bootstrap",
+    callback = function(ev)
+      if not config.is_configured() then
+        return
+      end
+      local cfg = config.get()
+      if cfg.auto_start then
+        M.start(ev.buf)
+      elseif cfg.shortcuts.enabled then
+        shortcuts.attach(ev.buf, cfg)
+      end
+    end,
+  })
+end
+
+---Find the active project_hash associated with `target_buf`, if any.
+---@param target_buf integer
+---@return string | nil
+local function find_active_hash_for_buffer(target_buf)
+  for hash, session in pairs(active_projects) do
+    if session.buffers[target_buf] then
+      return hash
+    end
+  end
+  return nil
+end
+
 ---Resolve the tracked project_hash matching `bufnr`, if any.
 ---@param target_buf integer
 ---@param explicit_buf boolean
@@ -369,6 +644,11 @@ end)
 local function resolve_tracked_hash(target_buf, explicit_buf, cfg)
   if not vim.api.nvim_buf_is_valid(target_buf) then
     return nil
+  end
+
+  local active_hash = find_active_hash_for_buffer(target_buf)
+  if active_hash then
+    return active_hash
   end
 
   local raw_name = vim.api.nvim_buf_get_name(target_buf)
@@ -423,7 +703,20 @@ end
 ---@param opts table | nil
 ---@return NuxifierConfig
 function M.setup(opts)
-  return config.setup(opts)
+  local cfg = config.setup(opts)
+  ensure_bootstrap_autocmd()
+  if cfg.auto_start or cfg.shortcuts.enabled then
+    local cur_buf = vim.api.nvim_get_current_buf()
+    if vim.api.nvim_buf_is_valid(cur_buf) and is_tex_buffer(cur_buf) then
+      local name = vim.api.nvim_buf_get_name(cur_buf)
+      if cfg.auto_start and name ~= "" then
+        M.start(cur_buf)
+      elseif cfg.shortcuts.enabled then
+        shortcuts.attach(cur_buf, cfg)
+      end
+    end
+  end
+  return cfg
 end
 
 ---Return live build and diagnostic status for statusline integrations.
@@ -449,28 +742,178 @@ function M.status(bufnr)
   end
 
   local st = project_status[hash] or default_status(cfg)
+  st.active = active_projects[hash] ~= nil
   return vim.deepcopy(st)
 end
 
 ---Start live LaTeX compilation for the given or current buffer.
 ---@param bufnr integer | nil
+---@return boolean started
+---@return string | nil err
 function M.start(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: start() is not implemented yet (see TASKS.md Slice 7)", vim.log.levels.WARN)
+  local cfg = config.get()
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+
+  if not vim.api.nvim_buf_is_valid(target_buf) then
+    local msg = "invalid buffer for start"
+    vim.notify("nuxifier: " .. msg, vim.log.levels.ERROR)
+    return false, msg
+  end
+
+  local project, err = root.detect(target_buf, cfg)
+  if not project then
+    local msg = tostring(err or "no LaTeX project found")
+    vim.notify("nuxifier: " .. msg, vim.log.levels.ERROR)
+    return false, msg
+  end
+
+  local hash = project.project_hash
+  local st = ensure_project_status(project, cfg)
+
+  local existing = active_projects[hash]
+  if existing then
+    existing.project = project
+    attach_buffer_to_session(existing, target_buf, cfg)
+    st.active = true
+    return true, nil
+  end
+
+  local augroup_name = "nuxifier_live_" .. hash
+  local augroup = vim.api.nvim_create_augroup(augroup_name, { clear = true })
+
+  ---@type NuxifierLiveSession
+  local session = {
+    project = project,
+    augroup = augroup,
+    augroup_name = augroup_name,
+    buffers = {},
+  }
+  active_projects[hash] = session
+  st.active = true
+
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = augroup,
+    desc = "Nuxifier: cancel active jobs and clean up on exit",
+    callback = function()
+      local live = active_projects[hash]
+      local cur_cfg = config.get()
+      local proj = (live and live.project) or project_meta[hash] or project
+      stop_project(hash)
+      if cur_cfg.shadow.cleanup_on_exit and proj then
+        local base_root = shadow.resolve_base_dir(cur_cfg)
+        local proj_base = vim.fs.joinpath(base_root, hash)
+        if vim.uv.fs_stat(proj_base) ~= nil then
+          ---@type NuxifierWorkspace
+          local ws = {
+            project_hash = hash,
+            root_dir = proj.root_dir,
+            base_dir = proj_base,
+            src_dir = vim.fs.joinpath(proj_base, "src"),
+            build_dir = vim.fs.joinpath(proj_base, "build"),
+            fmt_dir = vim.fs.joinpath(proj_base, "fmt"),
+            live_dir = vim.fs.joinpath(proj_base, "live"),
+            using_shm = vim.startswith(proj_base, "/dev/shm/"),
+            shadowed_files = {},
+          }
+          pcall(shadow.cleanup, ws, true)
+        end
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
+    group = augroup,
+    pattern = { "*.tex", "*.ltx", "*.sty", "*.cls", "*.bib", "*.tikz", "*.pgf" },
+    desc = "Nuxifier: attach newly opened project buffers",
+    callback = function(ev)
+      local live = active_projects[hash]
+      if not live or live.buffers[ev.buf] or not vim.api.nvim_buf_is_valid(ev.buf) then
+        return
+      end
+      local cur_cfg = config.get()
+      if is_project_source_buffer(ev.buf, live.project, cur_cfg) then
+        attach_buffer_to_session(live, ev.buf, cur_cfg)
+      end
+    end,
+  })
+
+  attach_buffer_to_session(session, target_buf, cfg)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if b ~= target_buf and is_project_source_buffer(b, project, cfg) then
+      attach_buffer_to_session(session, b, cfg)
+    end
+  end
+
+  return true, nil
 end
 
 ---Stop live LaTeX compilation and cancel active jobs for the current project.
 ---@param bufnr integer | nil
+---@return boolean stopped
+---@return string | nil err
 function M.stop(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: stop() is not implemented yet (see TASKS.md Slice 7)", vim.log.levels.WARN)
+  local cfg = config.get()
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+
+  local hash = nil
+  if vim.api.nvim_buf_is_valid(target_buf) then
+    hash = find_active_hash_for_buffer(target_buf)
+    if not hash then
+      hash = resolve_tracked_hash(target_buf, explicit_buf, cfg)
+    end
+    if not hash then
+      local detected = root.detect(target_buf, cfg)
+      if detected then
+        hash = detected.project_hash
+      end
+    end
+  end
+
+  if not hash then
+    return false, "no active LaTeX project found"
+  end
+
+  local was_active = stop_project(hash)
+  return was_active, nil
 end
 
 ---Toggle live LaTeX compilation for the given or current buffer.
 ---@param bufnr integer | nil
+---@return boolean active
+---@return string | nil err
 function M.toggle(bufnr)
-  local _ = bufnr
-  vim.notify("nuxifier: toggle() is not implemented yet (see TASKS.md Slice 7)", vim.log.levels.WARN)
+  local cfg = config.get()
+  local explicit_buf = bufnr ~= nil and bufnr ~= 0
+  local target_buf = explicit_buf and bufnr or vim.api.nvim_get_current_buf()
+
+  if not vim.api.nvim_buf_is_valid(target_buf) then
+    local msg = "invalid buffer for toggle"
+    vim.notify("nuxifier: " .. msg, vim.log.levels.ERROR)
+    return false, msg
+  end
+
+  local hash = find_active_hash_for_buffer(target_buf)
+  if not hash then
+    local tracked = resolve_tracked_hash(target_buf, explicit_buf, cfg)
+    if tracked and active_projects[tracked] then
+      hash = tracked
+    else
+      local detected = root.detect(target_buf, cfg)
+      if detected and active_projects[detected.project_hash] then
+        hash = detected.project_hash
+      end
+    end
+  end
+
+  if hash and active_projects[hash] then
+    stop_project(hash)
+    return false, nil
+  end
+
+  local ok, err = M.start(target_buf)
+  return ok, err
 end
 
 ---Trigger a full build for the current project.

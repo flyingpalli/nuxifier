@@ -151,22 +151,23 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 7: Autocmd Lifecycle, Public Commands, Texifier Shortcuts, and VimTeX Coexistence
+## Slice 7: Autocmd Lifecycle, Public Commands, Texifier Shortcuts, and VimTeX Coexistence [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/lifecycle_shortcuts_spec.lua`, plus full Phase 1 and Phase 2 regression suite, passing).
 - **Suggested thinking level**: High (Neovim autocmd plumbing, buffer-local keymap conflict detection, and end-to-end integration tests).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/shortcuts.lua`
-  - Modify `lua/nuxifier/init.lua` (complete `start`, `stop`, `toggle`, autocmd group, `VimLeavePre` hook)
-  - Modify `plugin/nuxifier.lua` (if any lazy filetype bootstrap for `auto_start = true` is needed)
-  - Create `tests/lifecycle_shortcuts_spec.lua`
+  - [x] Modify `lua/nuxifier/shortcuts.lua`
+  - [x] Modify `lua/nuxifier/init.lua` (complete `start`, `stop`, `toggle`, autocmd group, `VimLeavePre` hook)
+  - [x] Modify `plugin/nuxifier.lua` (if any lazy filetype bootstrap for `auto_start = true` is needed)
+  - [x] Create `tests/lifecycle_shortcuts_spec.lua`
 - **Acceptance criteria**:
-  - `:NuxifierStart`, `:NuxifierStop`, and `:NuxifierToggle` attach and detach project-scoped autocmds (`TextChanged`, `TextChangedI` when configured, `BufWritePost`, `BufUnload`, `VimLeavePre`) without leaking autocmds across repeated toggles.
-  - Editing a live-enabled buffer schedules debounced builds, saving triggers a full build when `partial.full_build_on_save = true`, and `:NuxifierStop` cancels active builds and clears timers.
-  - `shortcuts.attach` binds nothing when `shortcuts.enabled = false`.
-  - When `shortcuts.enabled = true`, buffer-local mappings attach cleanly and never overwrite existing VimTeX or user mappings when `coexistence.respect_vimtex = true` and `coexistence.override_vimtex_keymaps = false`.
-  - Setting `coexistence.override_vimtex_keymaps = true` explicitly permits replacing colliding buffer-local mappings.
-  - `shortcuts.detach` removes only mappings created by `nuxifier.nvim`.
+  - [x] `:NuxifierStart`, `:NuxifierStop`, and `:NuxifierToggle` attach and detach project-scoped autocmds (`TextChanged`, `TextChangedI` when configured, `BufWritePost`, `BufUnload`, `VimLeavePre`) without leaking autocmds across repeated toggles.
+  - [x] Editing a live-enabled buffer schedules debounced builds, saving triggers a full build when `partial.full_build_on_save = true`, and `:NuxifierStop` cancels active builds and clears timers.
+  - [x] `shortcuts.attach` binds nothing when `shortcuts.enabled = false`.
+  - [x] When `shortcuts.enabled = true`, buffer-local mappings attach cleanly and never overwrite existing VimTeX or user mappings when `coexistence.respect_vimtex = true` and `coexistence.override_vimtex_keymaps = false`.
+  - [x] Setting `coexistence.override_vimtex_keymaps = true` explicitly permits replacing colliding buffer-local mappings.
+  - [x] `shortcuts.detach` removes only mappings created by `nuxifier.nvim`.
 - **Required automated tests (`tests/lifecycle_shortcuts_spec.lua`)**:
-  - Start -> edit buffer -> wait for debounced build -> verify `live/main.pdf` updated and `status().state == "idle"` -> stop -> verify autocmds removed.
-  - VimTeX coexistence test: set `vim.g.loaded_vimtex = 1` and define a mock buffer-local `<localleader>nt` mapping, attach shortcuts with `override_vimtex_keymaps = false`, assert existing mapping is preserved, then re-test with `override_vimtex_keymaps = true` and assert override works.
-  - Full regression run of `./scripts/test.sh` passing all Phase 1 and Phase 2 spec files with zero errors.
+  - [x] Start -> edit buffer -> wait for debounced build -> verify `live/main.pdf` updated and `status().state == "idle"` -> stop -> verify autocmds removed.
+  - [x] VimTeX coexistence test: set `vim.g.loaded_vimtex = 1` and define a mock buffer-local `<localleader>nt` mapping, attach shortcuts with `override_vimtex_keymaps = false`, assert existing mapping is preserved, then re-test with `override_vimtex_keymaps = true` and assert override works.
+  - [x] Full regression run of `./scripts/test.sh` passing all Phase 1 and Phase 2 spec files with zero errors.
