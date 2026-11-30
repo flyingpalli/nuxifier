@@ -4,28 +4,29 @@ Phase 2 is split into 7 self-contained vertical slices. Finish each slice and pa
 
 ---
 
-## Slice 1: Project Root Detection, Engine Detection, and Shadow Workspace
+## Slice 1: Project Root Detection, Engine Detection, and Shadow Workspace [COMPLETED]
 
+- **Status**: Complete (all acceptance criteria and automated tests in `tests/root_shadow_spec.lua` passing).
 - **Suggested thinking level**: High (straightforward filesystem, kpathsea env, and buffer-mirror logic with clear edge cases).
 - **Files to create or modify**:
-  - Modify `lua/nuxifier/root.lua`
-  - Modify `lua/nuxifier/shadow.lua`
-  - Create `tests/root_shadow_spec.lua`
+  - [x] Modify `lua/nuxifier/root.lua`
+  - [x] Modify `lua/nuxifier/shadow.lua`
+  - [x] Create `tests/root_shadow_spec.lua`
 - **Acceptance criteria**:
-  - `root.parse_magic_comments` extracts `% !TEX root = ...` and `% !TEX program = ...` (including `TS-program`) from the first 20 lines.
-  - `root.detect` resolves `main_tex` from `% !TEX root` on a subfile (e.g., `sections/analysis.tex` -> `main.tex`), from `\documentclass` in the current file, or by scanning upward for a root `.tex` file, returning a deterministic `project_hash`.
-  - `root.detect_engine` honors config override -> magic comment -> package heuristic (`fontspec`, `luacode`, `unicode-math`, `polyglossia`) -> `pdflatex` default.
-  - `shadow.resolve_base_dir` selects `/dev/shm/nuxifier-nvim` when writable with free space >= `shadow.min_shm_free_mb`, and falls back to `shadow.fallback_dir` when `prefer_shm = false` or `/dev/shm` fails checks.
-  - `shadow.ensure` creates `src/`, `build/`, `fmt/`, and `live/` directories cleanly.
-  - `shadow.sync_buffers` flushes modified Neovim buffers under `root_dir` into `src/<relpath>`, removes stale shadow files once a buffer is no longer modified, and leaves untouched assets on disk.
-  - `shadow.build_env` returns `TEXINPUTS`, `BIBINPUTS`, and `BSTINPUTS` with `<src_dir>//:<root_dir>//:` ordering.
-  - `shadow.ensure_include_dirs` creates matching empty subdirectories under `build/`.
+  - [x] `root.parse_magic_comments` extracts `% !TEX root = ...` and `% !TEX program = ...` (including `TS-program`) from the first 20 lines.
+  - [x] `root.detect` resolves `main_tex` from `% !TEX root` on a subfile (e.g., `sections/analysis.tex` -> `main.tex`), from `\documentclass` in the current file, or by scanning upward for a root `.tex` file, returning a deterministic `project_hash`.
+  - [x] `root.detect_engine` honors config override -> magic comment -> package heuristic (`fontspec`, `luacode`, `unicode-math`, `polyglossia`) -> `pdflatex` default.
+  - [x] `shadow.resolve_base_dir` selects `/dev/shm/nuxifier-nvim` when writable with free space >= `shadow.min_shm_free_mb`, and falls back to `shadow.fallback_dir` when `prefer_shm = false` or `/dev/shm` fails checks.
+  - [x] `shadow.ensure` creates `src/`, `build/`, `fmt/`, and `live/` directories cleanly.
+  - [x] `shadow.sync_buffers` flushes modified Neovim buffers under `root_dir` into `src/<relpath>`, removes stale shadow files once a buffer is no longer modified, and leaves untouched assets on disk.
+  - [x] `shadow.build_env` returns `TEXINPUTS`, `BIBINPUTS`, and `BSTINPUTS` with `<src_dir>//:<root_dir>//:` ordering.
+  - [x] `shadow.ensure_include_dirs` creates matching empty subdirectories under `build/`.
 - **Required automated tests (`tests/root_shadow_spec.lua`)**:
-  - Magic comment parsing and relative `% !TEX root` resolution from a nested subfile.
-  - Engine detection across config override, magic comment, `fontspec`/`luacode` heuristics, and default fallback.
-  - `/dev/shm` selection and cache-directory fallback (mocking low threshold / `prefer_shm = false`).
-  - Unsaved buffer shadowing into `src/` and stale-shadow removal after buffer save/reset.
-  - `pdflatex` smoke compile using `shadow.build_env` where an unsaved shadow copy of `sections/analysis.tex` overrides the on-disk file while `refs.bib` resolves from `root_dir`.
+  - [x] Magic comment parsing and relative `% !TEX root` resolution from a nested subfile.
+  - [x] Engine detection across config override, magic comment, `fontspec`/`luacode` heuristics, and default fallback.
+  - [x] `/dev/shm` selection and cache-directory fallback (mocking low threshold / `prefer_shm = false`).
+  - [x] Unsaved buffer shadowing into `src/` and stale-shadow removal after buffer save/reset.
+  - [x] `pdflatex` smoke compile using `shadow.build_env` where an unsaved shadow copy of `sections/analysis.tex` overrides the on-disk file while `refs.bib` resolves from `root_dir`.
 
 ---
 

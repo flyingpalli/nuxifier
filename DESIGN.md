@@ -196,7 +196,7 @@ Each `project_hash` owns one state record in `compiler.lua`:
   - A `VimLeavePre` autocmd calls `compiler.cancel_all()` so orphaned `pdflatex` or `biber` processes never outlive Neovim.
 - Multi-pass bibliography and cross-reference pipeline (full builds only):
   1. Run engine pass 1.
-  2. If `compiler.bib_tool ~= "none"` and `.bcf` (for `biber`) or `\bibdata` in `.aux` (for `bibtex`) changed hash compared to the previous bibliography run, execute `biber --input-directory <root_dir> --output-directory <build_dir> <jobname>` (or `bibtex` with `BIBINPUTS`/`BSTINPUTS` set).
+  2. If `compiler.bib_tool ~= "none"` and `.bcf` (for `biber`) or `\bibdata` in `.aux` (for `bibtex`) changed hash compared to the previous bibliography run, execute `biber --output-directory <build_dir> <jobname>` with `cwd = <build_dir>` and `BIBINPUTS`/`BSTINPUTS` from `shadow.build_env(ws)` (passing `--input-directory <root_dir>` causes Biber 2.18 to look for `<jobname>.bcf` in `<root_dir>` instead of `<build_dir>`, whereas `cwd = <build_dir>` with `BIBINPUTS` resolves shadowed `.bib` files in `<src_dir>` before `<root_dir>`), or `bibtex` with `cwd = <build_dir>` and `BIBINPUTS`/`BSTINPUTS` set.
   3. Inspect the log for rerun cues (`Rerun to get cross-references right`, `Please rerun LaTeX`, `Rerun to get citations correct`). Rerun up to `compiler.max_reruns` times.
   4. Live draft edits (`trigger == "edit"`) run a single fast pass unless `mode == "full"` and bibliography state is stale on first build.
 
