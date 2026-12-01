@@ -82,6 +82,15 @@ local project_viewer_opened = {}
 local project_viewer_opening = {}
 
 ---@type table<string, integer>
+local project_viewer_gen = {}
+
+---@type table<string, boolean>
+local project_pending_forward = {}
+
+---@type table<string, table<string, boolean>>
+local tracked_workspaces = {}
+
+---@type table<string, integer>
 local project_last_handled_run = {}
 
 local reset_generation = 0
@@ -206,6 +215,10 @@ local function apply_compiler_snapshot(project, snap)
   if type(log_p) == "string" and log_p ~= "" then
     project_log_path[hash] = log_p
   end
+  if type(snap.ws_base_dir) == "string" and snap.ws_base_dir ~= "" then
+    tracked_workspaces[hash] = tracked_workspaces[hash] or {}
+    tracked_workspaces[hash][normalize_abs(snap.ws_base_dir)] = true
+  end
   st.last_duration_ms = snap.last_duration_ms
 end
 
@@ -323,6 +336,8 @@ local function maybe_handle_build_completion(project, snap)
   local build_meta = snap.last_sync_meta
   local ws = build_workspace_for_sync(project, cfg, build_meta, nil)
   if ws then
+    tracked_workspaces[hash] = tracked_workspaces[hash] or {}
+    tracked_workspaces[hash][normalize_abs(ws.base_dir)] = true
     synctex.register_context(ws, build_meta)
   end
 
@@ -335,32 +350,11 @@ local function maybe_handle_build_completion(project, snap)
     return
   end
 
-  if cfg.viewer.auto_open and not project_viewer_opened[hash] and not project_viewer_opening[hash] then
-    local gen = reset_generation
-    local live_pdf = res.live_pdf
-    ---@type NuxifierViewerOpenOpts
-    local open_opts = {
-      focus = cfg.viewer.focus_on_open,
-      editor_cmd = (cfg.synctex.enabled and cfg.synctex.inverse_search) and synctex.editor_command() or nil,
-    }
-    project_viewer_opening[hash] = true
-    adapter.is_running(live_pdf, function(running)
-      if gen ~= reset_generation then
-        return
-      end
-      project_viewer_opening[hash] = nil
-      if running then
-        project_viewer_opened[hash] = true
-        return
-      end
-      local opened = adapter.open(live_pdf, open_opts)
-      if opened then
-        project_viewer_opened[hash] = true
-      end
-    end)
-  end
-
-  if cfg.synctex.enabled and cfg.synctex.auto_forward_on_build then
+  local function maybe_auto_forward()
+    local latest_cfg = config.get()
+    if not (latest_cfg.synctex.enabled and latest_cfg.synctex.auto_forward_on_build) then
+      return
+    end
     local cur_buf = vim.api.nvim_get_current_buf()
     if vim.api.nvim_buf_is_valid(cur_buf) then
       local cur_name = vim.api.nvim_buf_get_name(cur_buf)
@@ -369,6 +363,51 @@ local function maybe_handle_build_completion(project, snap)
       end
     end
   end
+
+  if cfg.viewer.auto_open and not project_viewer_opened[hash] then
+    if project_viewer_opening[hash] then
+      if cfg.synctex.enabled and cfg.synctex.auto_forward_on_build then
+        project_pending_forward[hash] = true
+      end
+      return
+    end
+
+    local gen = reset_generation
+    local vgen = project_viewer_gen[hash] or 0
+    local live_pdf = res.live_pdf
+    ---@type NuxifierViewerOpenOpts
+    local open_opts = {
+      focus = cfg.viewer.focus_on_open,
+      editor_cmd = (cfg.synctex.enabled and cfg.synctex.inverse_search) and synctex.editor_command() or nil,
+    }
+    project_viewer_opening[hash] = true
+    project_pending_forward[hash] = (cfg.synctex.enabled and cfg.synctex.auto_forward_on_build) == true
+    adapter.is_running(live_pdf, function(running)
+      if gen ~= reset_generation or (project_viewer_gen[hash] or 0) ~= vgen then
+        return
+      end
+      project_viewer_opening[hash] = nil
+      local do_fwd = project_pending_forward[hash] == true
+      project_pending_forward[hash] = nil
+      if running then
+        project_viewer_opened[hash] = true
+        if do_fwd then
+          maybe_auto_forward()
+        end
+        return
+      end
+      local opened = adapter.open(live_pdf, open_opts)
+      if opened then
+        project_viewer_opened[hash] = true
+        if do_fwd then
+          maybe_auto_forward()
+        end
+      end
+    end)
+    return
+  end
+
+  maybe_auto_forward()
 end
 
 compiler.set_state_listener(function(project, snap)
@@ -386,6 +425,9 @@ compiler.set_state_listener(function(project, snap)
     project_toggle_run_count = {}
     project_viewer_opened = {}
     project_viewer_opening = {}
+    project_viewer_gen = {}
+    project_pending_forward = {}
+    tracked_workspaces = {}
     project_last_handled_run = {}
     reset_generation = reset_generation + 1
     synctex.reset()
@@ -484,11 +526,13 @@ local function stop_project(hash)
 
   compiler.cancel(hash)
 
-  -- Intentionally clear viewer-opened state on stop so restarting live mode can reopen
-  -- a viewer that was closed while stopped; adapter.is_running() still avoids duplicate
-  -- viewer windows if the viewer remained open.
+  -- Intentionally clear viewer-opened state on stop (and advance viewer generation to invalidate
+  -- any in-flight is_running callback) so restarting live mode can reopen a viewer that was closed
+  -- while stopped; adapter.is_running() still avoids duplicate viewer windows if it stayed open.
+  project_viewer_gen[hash] = (project_viewer_gen[hash] or 0) + 1
   project_viewer_opened[hash] = nil
   project_viewer_opening[hash] = nil
+  project_pending_forward[hash] = nil
 
   if project_status[hash] then
     project_status[hash].active = false
@@ -517,7 +561,7 @@ local function attach_buffer_to_session(session, bufnr, cfg)
   local augroup = session.augroup
 
   local edit_events = { "TextChanged" }
-  if cfg.diagnostics.update_in_insert then
+  if cfg.compile_in_insert then
     table.insert(edit_events, "TextChangedI")
   end
 
@@ -531,6 +575,7 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       local cur_cfg = config.get()
+      live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
       ---@type NuxifierBuildRequest
       local req = {
@@ -555,6 +600,7 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       local cur_cfg = config.get()
+      live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
       local use_full = (cur_cfg.partial.full_build_on_save == true) or (not partial_on)
       ---@type NuxifierBuildRequest
@@ -601,9 +647,75 @@ local function attach_buffer_to_session(session, bufnr, cfg)
   if cfg.shortcuts.enabled and is_tex_buffer(bufnr) then
     shortcuts.attach(bufnr, cfg)
   end
+
+  if project_diagnostics[hash] and #project_diagnostics[hash] > 0 then
+    parser.refresh_buffer_diagnostics(bufnr, project_diagnostics[hash], session.project.root_dir)
+  end
 end
 
----Ensure the lazy FileType bootstrap autocmd exists (idempotent with plugin/nuxifier.lua).
+---Cleanly stop all sessions, terminate active compiler process groups, and optionally delete shadow dirs on exit.
+local function handle_vim_leave()
+  local cur_cfg = config.get()
+
+  local active_hashes = {}
+  for h in pairs(active_projects) do
+    table.insert(active_hashes, h)
+  end
+  for _, h in ipairs(active_hashes) do
+    stop_project(h)
+  end
+
+  compiler.shutdown()
+
+  if not cur_cfg.shadow.cleanup_on_exit then
+    return
+  end
+
+  sync_from_compiler()
+  local base_root = shadow.resolve_base_dir(cur_cfg)
+  local all_hashes = {}
+  for h in pairs(project_meta) do
+    all_hashes[h] = true
+  end
+  for h in pairs(tracked_workspaces) do
+    all_hashes[h] = true
+  end
+
+  for h in pairs(all_hashes) do
+    local proj = project_meta[h]
+    local root_dir = (proj and proj.root_dir) or ""
+    local bases = {}
+    if tracked_workspaces[h] then
+      for bdir in pairs(tracked_workspaces[h]) do
+        bases[normalize_abs(bdir)] = true
+      end
+    end
+    bases[normalize_abs(vim.fs.joinpath(base_root, h))] = true
+
+    for proj_base in pairs(bases) do
+      if vim.uv.fs_stat(proj_base) ~= nil then
+        ---@type NuxifierWorkspace
+        local ws = {
+          project_hash = h,
+          root_dir = root_dir,
+          base_dir = proj_base,
+          src_dir = vim.fs.joinpath(proj_base, "src"),
+          build_dir = vim.fs.joinpath(proj_base, "build"),
+          fmt_dir = vim.fs.joinpath(proj_base, "fmt"),
+          live_dir = vim.fs.joinpath(proj_base, "live"),
+          using_shm = vim.startswith(proj_base, "/dev/shm/"),
+          shadowed_files = {},
+        }
+        pcall(shadow.cleanup, ws, true)
+      end
+    end
+  end
+  tracked_workspaces = {}
+end
+
+local resolve_tracked_hash
+
+---Ensure the lazy FileType, BufReadPost, and VimLeavePre bootstrap autocmds exist.
 local function ensure_bootstrap_autocmd()
   local bootstrap_group = vim.api.nvim_create_augroup("nuxifier_bootstrap", { clear = true })
   vim.api.nvim_create_autocmd("FileType", {
@@ -614,13 +726,43 @@ local function ensure_bootstrap_autocmd()
       if not config.is_configured() then
         return
       end
+      if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
+        return
+      end
       local cfg = config.get()
-      if cfg.auto_start then
+      local buf_name = vim.api.nvim_buf_get_name(ev.buf)
+      if cfg.auto_start and buf_name ~= "" then
         M.start(ev.buf)
       elseif cfg.shortcuts.enabled then
         shortcuts.attach(ev.buf, cfg)
       end
     end,
+  })
+
+  vim.api.nvim_create_autocmd("BufReadPost", {
+    group = bootstrap_group,
+    pattern = { "*.tex", "*.ltx", "*.sty", "*.cls", "*.bib", "*.tikz", "*.pgf" },
+    desc = "Nuxifier: publish cached build diagnostics on newly opened project files",
+    callback = function(ev)
+      if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
+        return
+      end
+      if next(project_diagnostics) == nil then
+        return
+      end
+      local cfg = config.get()
+      local hash = resolve_tracked_hash(ev.buf, false, cfg)
+      if hash and project_diagnostics[hash] and #project_diagnostics[hash] > 0 then
+        local proj = project_meta[hash]
+        parser.refresh_buffer_diagnostics(ev.buf, project_diagnostics[hash], proj and proj.root_dir or nil)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = bootstrap_group,
+    desc = "Nuxifier: cancel active compiler jobs and clean up shadow workspaces on exit",
+    callback = handle_vim_leave,
   })
 end
 
@@ -641,7 +783,7 @@ end
 ---@param explicit_buf boolean
 ---@param cfg NuxifierConfig
 ---@return string | nil
-local function resolve_tracked_hash(target_buf, explicit_buf, cfg)
+resolve_tracked_hash = function(target_buf, explicit_buf, cfg)
   if not vim.api.nvim_buf_is_valid(target_buf) then
     return nil
   end
@@ -705,9 +847,28 @@ end
 function M.setup(opts)
   local cfg = config.setup(opts)
   ensure_bootstrap_autocmd()
+  if not cfg.shortcuts.enabled then
+    shortcuts.reset()
+  end
+
+  -- Refresh buffer autocmds and shortcuts on any already-active live sessions.
+  for _, session in pairs(active_projects) do
+    local old_bufs = {}
+    for b in pairs(session.buffers) do
+      table.insert(old_bufs, b)
+      pcall(vim.api.nvim_clear_autocmds, { group = session.augroup, buffer = b })
+    end
+    session.buffers = {}
+    for _, b in ipairs(old_bufs) do
+      if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_is_loaded(b) then
+        attach_buffer_to_session(session, b, cfg)
+      end
+    end
+  end
+
   if cfg.auto_start or cfg.shortcuts.enabled then
     local cur_buf = vim.api.nvim_get_current_buf()
-    if vim.api.nvim_buf_is_valid(cur_buf) and is_tex_buffer(cur_buf) then
+    if vim.api.nvim_buf_is_valid(cur_buf) and vim.bo[cur_buf].buftype == "" and is_tex_buffer(cur_buf) then
       local name = vim.api.nvim_buf_get_name(cur_buf)
       if cfg.auto_start and name ~= "" then
         M.start(cur_buf)
@@ -795,31 +956,7 @@ function M.start(bufnr)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = augroup,
     desc = "Nuxifier: cancel active jobs and clean up on exit",
-    callback = function()
-      local live = active_projects[hash]
-      local cur_cfg = config.get()
-      local proj = (live and live.project) or project_meta[hash] or project
-      stop_project(hash)
-      if cur_cfg.shadow.cleanup_on_exit and proj then
-        local base_root = shadow.resolve_base_dir(cur_cfg)
-        local proj_base = vim.fs.joinpath(base_root, hash)
-        if vim.uv.fs_stat(proj_base) ~= nil then
-          ---@type NuxifierWorkspace
-          local ws = {
-            project_hash = hash,
-            root_dir = proj.root_dir,
-            base_dir = proj_base,
-            src_dir = vim.fs.joinpath(proj_base, "src"),
-            build_dir = vim.fs.joinpath(proj_base, "build"),
-            fmt_dir = vim.fs.joinpath(proj_base, "fmt"),
-            live_dir = vim.fs.joinpath(proj_base, "live"),
-            using_shm = vim.startswith(proj_base, "/dev/shm/"),
-            shadowed_files = {},
-          }
-          pcall(shadow.cleanup, ws, true)
-        end
-      end
-    end,
+    callback = handle_vim_leave,
   })
 
   vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
@@ -1375,8 +1512,21 @@ function M.open_log(bufnr)
     vim.api.nvim_buf_set_lines(log_buf, 0, -1, false, { "Loading " .. log_path .. "..." })
     vim.bo[log_buf].modifiable = false
 
-    vim.cmd("botright split")
-    vim.api.nvim_win_set_buf(0, log_buf)
+    local reuse_win = nil
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local wb = vim.api.nvim_win_get_buf(win)
+      if vim.api.nvim_buf_is_valid(wb) and vim.bo[wb].filetype == "nuxifierlog" then
+        reuse_win = win
+        break
+      end
+    end
+    if reuse_win then
+      vim.api.nvim_set_current_win(reuse_win)
+      vim.api.nvim_win_set_buf(reuse_win, log_buf)
+    else
+      vim.cmd("botright split")
+      vim.api.nvim_win_set_buf(0, log_buf)
+    end
     load_file_into_scratch_buf_async(log_path, log_buf)
 
     return {

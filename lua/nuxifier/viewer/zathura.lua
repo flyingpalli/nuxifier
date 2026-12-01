@@ -24,6 +24,21 @@ local function normalize_abs(path)
   return vim.fs.normalize(abs)
 end
 
+---Compare two file paths, falling back to realpath resolution when symlinks differ.
+---@param a string
+---@param b string
+---@return boolean
+local function same_file_path(a, b)
+  local na = normalize_abs(a)
+  local nb = normalize_abs(b)
+  if na == nb then
+    return true
+  end
+  local ra = vim.uv.fs_realpath(na)
+  local rb = vim.uv.fs_realpath(nb)
+  return ra ~= nil and rb ~= nil and normalize_abs(ra) == normalize_abs(rb)
+end
+
 ---Parse a quoted string starting at `start_idx` (pointing at opening `quote_ch`).
 ---@param str string
 ---@param start_idx integer
@@ -425,7 +440,7 @@ local function find_matching_service(pdf_path, on_result)
             end
             if prop_res and prop_res.code == 0 then
               local fname = M.parse_dbus_filename(prop_res.stdout)
-              if fname and normalize_abs(fname) == target_pdf then
+              if fname and same_file_path(fname, target_pdf) then
                 resolved = true
                 local pid = tonumber(service:match("PID%-(%d+)$"))
                 on_result(service, pid)

@@ -174,7 +174,20 @@ local function rm_rf(path)
     end
   end
 
-  local ok, rmdir_err = vim.uv.fs_rmdir(norm)
+  local ok, rmdir_err, rmdir_name = vim.uv.fs_rmdir(norm)
+  if not ok and rmdir_name == "ENOTEMPTY" then
+    local retry_scan = vim.uv.fs_scandir(norm)
+    if retry_scan then
+      while true do
+        local cname = vim.uv.fs_scandir_next(retry_scan)
+        if not cname then
+          break
+        end
+        rm_rf(vim.fs.joinpath(norm, cname))
+      end
+    end
+    ok, rmdir_err = vim.uv.fs_rmdir(norm)
+  end
   if not ok then
     return false, "failed to remove directory " .. norm .. ": " .. tostring(rmdir_err)
   end
@@ -379,7 +392,13 @@ function M.build_env(ws)
   local function with_existing(var_name)
     local existing = vim.env[var_name]
     if type(existing) == "string" and existing ~= "" then
-      return prefix .. existing
+      local has_default_slot = vim.startswith(existing, ":")
+        or vim.endswith(existing, ":")
+        or existing:find("::", 1, true) ~= nil
+      if has_default_slot then
+        return prefix .. existing
+      end
+      return prefix .. existing .. ":"
     end
     return prefix
   end

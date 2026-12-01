@@ -178,6 +178,7 @@ describe("nuxifier Slice 7 lifecycle and autocmds", function()
       })
 
       nuxifier.setup({
+        compile_in_insert = false,
         debounce_ms = 60,
         preamble = { enabled = false },
         compiler = { bib_tool = "none", sync_pdf_to_root = false },
@@ -204,7 +205,7 @@ describe("nuxifier Slice 7 lifecycle and autocmds", function()
         events[ac.event] = true
       end
       assert.truthy(events.TextChanged, "TextChanged autocmd must be attached")
-      assert.falsy(events.TextChangedI, "TextChangedI must not attach when update_in_insert = false")
+      assert.falsy(events.TextChangedI, "TextChangedI must not attach when compile_in_insert = false")
       assert.truthy(events.BufWritePost, "BufWritePost autocmd must be attached")
       assert.truthy(events.BufUnload, "BufUnload autocmd must be attached")
       assert.truthy(events.VimLeavePre, "VimLeavePre autocmd must be attached")
@@ -383,10 +384,11 @@ describe("nuxifier Slice 7 lifecycle and autocmds", function()
     with_clean_env(function(ctx)
       local _, main_tex = make_temp_project(ctx)
 
-      -- 1. TextChangedI attached when diagnostics.update_in_insert = true; stop cancels pending timer.
+      -- 1. TextChangedI attached when compile_in_insert = true (decoupled from diagnostics.update_in_insert); stop cancels pending timer.
       nuxifier.setup({
+        compile_in_insert = true,
         debounce_ms = 5000,
-        diagnostics = { update_in_insert = true },
+        diagnostics = { update_in_insert = false },
         viewer = { name = "none" },
       })
 
@@ -404,7 +406,7 @@ describe("nuxifier Slice 7 lifecycle and autocmds", function()
           break
         end
       end
-      assert.truthy(has_tci, "TextChangedI must attach when update_in_insert = true")
+      assert.truthy(has_tci, "TextChangedI must attach when compile_in_insert = true")
 
       vim.api.nvim_exec_autocmds("TextChangedI", { buffer = buf })
       local snap_pending = compiler.get_state(proj.project_hash)

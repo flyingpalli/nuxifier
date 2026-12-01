@@ -29,6 +29,8 @@ local TEX_WRAP_COL = 79
 local MAX_OUTLINE_FILES = 512
 
 local diagnostic_ns = nil
+---@type table<string, table<integer, boolean>>
+local published_bufs_by_key = {}
 
 ---@type table<string, boolean>
 local KNOWN_FILE_EXTS = {
@@ -418,6 +420,13 @@ local function unwrap_tex_lines(log_text)
       if is_standalone_log_start(next_line) then
         break
       end
+      local tail_ch = buf:sub(-1)
+      if
+        (tail_ch == ")" or tail_ch == "]")
+        and (next_line:match("^/[^:]+:%d+:%s+") or next_line:match("^%./[^:]+:%d+:%s+"))
+      then
+        break
+      end
       buf = buf .. next_line
       last_len = #next_line
       i = i + 1
@@ -576,6 +585,52 @@ local function resolve_bib_path(raw_bib, ws, last_bib_file, shadow_rev)
   return real_path
 end
 
+---Extract an unquoted file path containing spaces after `(` when terminated by a known TeX extension.
+---@param line string
+---@param start_idx integer 1-indexed byte immediately after `(`
+---@return string | nil path
+---@return integer next_idx
+local function match_spaced_log_filepath(line, start_idx)
+  local segment = line:match("^([^%(%)%[%]%{%}]+)", start_idx)
+  if not segment or not segment:find("%s") then
+    return nil, start_idx
+  end
+  if
+    not (
+      vim.startswith(segment, "/")
+      or vim.startswith(segment, "./")
+      or vim.startswith(segment, "../")
+      or segment:find("/", 1, true)
+    )
+  then
+    return nil, start_idx
+  end
+
+  local best_end = nil
+  local search_pos = 1
+  local seg_len = #segment
+  while search_pos <= seg_len do
+    local dot_s, dot_e, ext = segment:find("%.([%a%d]+)", search_pos)
+    if not dot_s then
+      break
+    end
+    local after_ch = (dot_e < seg_len) and segment:sub(dot_e + 1, dot_e + 1) or ""
+    if (after_ch == "" or after_ch:match("%s")) and KNOWN_FILE_EXTS[ext:lower()] then
+      best_end = dot_e
+    end
+    search_pos = dot_s + 1
+  end
+
+  if best_end then
+    local candidate = segment:sub(1, best_end)
+    if looks_like_log_filepath(candidate) then
+      return candidate, start_idx + best_end
+    end
+  end
+
+  return nil, start_idx
+end
+
 ---Update the TeX `( ... )` file stack for a non-diagnostic log line.
 ---@param line string
 ---@param stack { is_file: boolean, path: string | nil }[]
@@ -590,7 +645,19 @@ local function update_file_stack(line, stack, state, ws, build_meta, shadow_rev)
   if line:match("^This is pdfTeX") or line:match("^This is LuaHBTeX") or line:match("^This is LuaTeX") or line:match("^This is XeTeX") then
     return
   end
-  if line:match("^%[%]\\") or line:match("^Transcript written on ") then
+  if line:match("^%[%]%s*\\") or line:match("^Transcript written on ") then
+    return
+  end
+  if
+    line:match("^l%.%d+%s")
+    or line:match("^<argument>")
+    or line:match("^<recently read>")
+    or line:match("^<inserted text>")
+    or line:match("^<to be read again>")
+    or line:match("^<output>")
+    or line:match("^<everypar>")
+    or line:match("^<*>")
+  then
     return
   end
 
@@ -613,12 +680,18 @@ local function update_file_stack(line, stack, state, ws, build_meta, shadow_rev)
           end
         end
       else
-        local s_tok, e_tok = line:find("[^%s%(%)%[%]%{%}]+", i + 1)
-        if s_tok == i + 1 then
-          local cand = line:sub(s_tok, e_tok)
-          if looks_like_log_filepath(cand) then
-            token = cand
-            advance = e_tok + 1
+        local spaced_tok, spaced_next = match_spaced_log_filepath(line, i + 1)
+        if spaced_tok then
+          token = spaced_tok
+          advance = spaced_next
+        else
+          local s_tok, e_tok = line:find("[^%s%(%)%[%]%{%}]+", i + 1)
+          if s_tok == i + 1 then
+            local cand = line:sub(s_tok, e_tok)
+            if looks_like_log_filepath(cand) then
+              token = cand
+              advance = e_tok + 1
+            end
           end
         end
       end
@@ -1155,37 +1228,98 @@ function M.publish_diagnostics(items, root_dir)
   end
 
   local norm_root = (type(root_dir) == "string" and root_dir ~= "") and normalize_abs(root_dir) or nil
+  local track_key = norm_root or "__all__"
+  local prev_published = published_bufs_by_key[track_key] or {}
+  local next_published = {}
 
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
+    if vim.api.nvim_buf_is_valid(bufnr) then
       local raw_name = vim.api.nvim_buf_get_name(bufnr)
-      if raw_name ~= "" then
-        local buf_path = normalize_abs(raw_name)
-        local in_project = (norm_root ~= nil and is_path_under(norm_root, buf_path)) or (by_file[buf_path] ~= nil)
-        if in_project then
-          local buf_diags = diag_enabled and by_file[buf_path] or nil
-          if buf_diags and #buf_diags > 0 then
-            local line_count = math.max(1, vim.api.nvim_buf_line_count(bufnr))
-            local clamped = {}
-            for _, d in ipairs(buf_diags) do
-              table.insert(clamped, {
-                lnum = math.min(d.lnum, line_count - 1),
-                col = d.col,
-                severity = d.severity,
-                message = d.message,
-                source = d.source,
-              })
-            end
-            vim.diagnostic.set(ns, bufnr, clamped)
-          else
-            vim.diagnostic.reset(ns, bufnr)
+      local buf_path = raw_name ~= "" and normalize_abs(raw_name) or nil
+      local in_project = prev_published[bufnr] == true
+        or (buf_path ~= nil and ((norm_root ~= nil and is_path_under(norm_root, buf_path)) or (by_file[buf_path] ~= nil)))
+      if in_project then
+        local buf_diags = (diag_enabled and buf_path ~= nil and vim.api.nvim_buf_is_loaded(bufnr))
+            and by_file[buf_path]
+          or nil
+        if buf_diags and #buf_diags > 0 then
+          local line_count = math.max(1, vim.api.nvim_buf_line_count(bufnr))
+          local clamped = {}
+          for _, d in ipairs(buf_diags) do
+            table.insert(clamped, {
+              lnum = math.min(d.lnum, line_count - 1),
+              col = d.col,
+              severity = d.severity,
+              message = d.message,
+              source = d.source,
+            })
           end
+          vim.diagnostic.set(ns, bufnr, clamped)
+          next_published[bufnr] = true
+        else
+          vim.diagnostic.reset(ns, bufnr)
         end
       end
     end
   end
 
+  published_bufs_by_key[track_key] = next_published
   return counts
+end
+
+---Publish cached diagnostics for a single newly opened project buffer.
+---@param bufnr integer
+---@param items NuxifierDiagnosticItem[] | nil
+---@param root_dir string | nil
+function M.refresh_buffer_diagnostics(bufnr, items, root_dir)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  local raw_name = vim.api.nvim_buf_get_name(bufnr)
+  if raw_name == "" then
+    return
+  end
+
+  local cfg = config.get()
+  local ns = M.namespace()
+  if cfg.diagnostics then
+    pcall(vim.diagnostic.config, { update_in_insert = cfg.diagnostics.update_in_insert == true }, ns)
+  end
+  if cfg.diagnostics and cfg.diagnostics.enabled == false then
+    vim.diagnostic.reset(ns, bufnr)
+    return
+  end
+
+  local target_path = normalize_abs(raw_name)
+  local matched = {}
+  for _, item in ipairs(items or {}) do
+    if type(item) == "table" and type(item.file) == "string" and item.file ~= "" then
+      if normalize_abs(item.file) == target_path then
+        table.insert(matched, item)
+      end
+    end
+  end
+
+  if #matched == 0 then
+    return
+  end
+
+  local line_count = math.max(1, vim.api.nvim_buf_line_count(bufnr))
+  local clamped = {}
+  for _, d in ipairs(matched) do
+    table.insert(clamped, {
+      lnum = math.min(math.max(0, tonumber(d.lnum) or 0), line_count - 1),
+      col = math.max(0, tonumber(d.col) or 0),
+      severity = d.severity or vim.diagnostic.severity.ERROR,
+      message = tostring(d.message or ""),
+      source = tostring(d.source or "nuxifier"),
+    })
+  end
+
+  vim.diagnostic.set(ns, bufnr, clamped)
+  local norm_root = (type(root_dir) == "string" and root_dir ~= "") and normalize_abs(root_dir) or "__all__"
+  published_bufs_by_key[norm_root] = published_bufs_by_key[norm_root] or {}
+  published_bufs_by_key[norm_root][bufnr] = true
 end
 
 ---Clear nuxifier diagnostics for one buffer or all buffers.
@@ -1193,11 +1327,15 @@ end
 function M.clear_diagnostics(bufnr)
   local ns = M.namespace()
   if bufnr ~= nil then
+    for _, set in pairs(published_bufs_by_key) do
+      set[bufnr] = nil
+    end
     if vim.api.nvim_buf_is_valid(bufnr) then
       vim.diagnostic.reset(ns, bufnr)
     end
     return
   end
+  published_bufs_by_key = {}
   vim.diagnostic.reset(ns)
 end
 

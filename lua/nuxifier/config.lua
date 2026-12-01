@@ -71,6 +71,7 @@
 
 ---@class NuxifierConfig
 ---@field auto_start boolean
+---@field compile_in_insert boolean
 ---@field debounce_ms integer
 ---@field log_level NuxifierLogLevel
 ---@field compiler NuxifierCompilerConfig
@@ -88,6 +89,7 @@ local M = {}
 ---@type NuxifierConfig
 M.defaults = {
   auto_start = false,
+  compile_in_insert = false,
   debounce_ms = 350,
   log_level = "warn",
   compiler = {
@@ -257,6 +259,7 @@ function M.validate(cfg)
   end
 
   check(check_type(cfg.auto_start, "boolean", "auto_start"))
+  check(check_type(cfg.compile_in_insert, "boolean", "compile_in_insert"))
   check(check_integer_min(cfg.debounce_ms, 0, "debounce_ms"))
   check(check_enum(cfg.log_level, { "debug", "info", "warn", "error" }, "log_level"))
 

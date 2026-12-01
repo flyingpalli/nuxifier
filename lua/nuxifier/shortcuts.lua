@@ -35,6 +35,16 @@ local LOG_LEVEL_RANK = {
 ---@type table<integer, table<string, NuxifierAttachedMapping>>
 local attached_maps = {}
 
+local shortcuts_augroup = nil
+
+---@return integer
+local function ensure_shortcuts_augroup()
+  if not shortcuts_augroup then
+    shortcuts_augroup = vim.api.nvim_create_augroup("nuxifier_shortcuts", { clear = true })
+  end
+  return shortcuts_augroup
+end
+
 ---@type table<string, NuxifierShortcutDef>
 local DEFAULT_DEFS = {
   toggle = {
@@ -565,6 +575,20 @@ local function resolve_lhs(def, override_val, prefix)
   return (prefix or "") .. raw
 end
 
+---Check whether an active buffer-local mapping entry belongs to nuxifier's tracked record.
+---@param current table | nil
+---@param tracked_entry NuxifierAttachedMapping | nil
+---@return boolean
+local function is_owned_mapping(current, tracked_entry)
+  if not current or current.buffer ~= 1 or not tracked_entry then
+    return false
+  end
+  if tracked_entry.callback ~= nil then
+    return current.callback == tracked_entry.callback
+  end
+  return (current.rhs == tracked_entry.rhs) and (current.desc == tracked_entry.desc)
+end
+
 ---Prune invalid buffer entries from the internal tracking table.
 local function prune_invalid_buffers()
   for b in pairs(attached_maps) do
@@ -598,6 +622,9 @@ function M.attach(bufnr, cfg)
 
   local resolved_cfg = cfg or config.get()
   if not resolved_cfg.shortcuts.enabled then
+    if attached_maps[target_buf] then
+      M.detach(target_buf)
+    end
     return false
   end
 
@@ -608,11 +635,8 @@ function M.attach(bufnr, cfg)
   local allow_override = override_vimtex or (not respect_vimtex)
   local vimtex_loaded = M.is_vimtex_loaded()
 
-  local buf_tracked = attached_maps[target_buf]
-  if not buf_tracked then
-    buf_tracked = {}
-    attached_maps[target_buf] = buf_tracked
-  end
+  local prev_tracked = attached_maps[target_buf] or {}
+  local new_tracked = {}
 
   local prefix = resolved_cfg.shortcuts.prefix or ""
   local user_mappings = resolved_cfg.shortcuts.mappings or {}
@@ -625,9 +649,8 @@ function M.attach(bufnr, cfg)
       local rhs = lhs and resolve_rhs(key) or nil
       if lhs and rhs then
         local existing = get_existing_map(target_buf, def.mode, lhs)
-        local is_ours = existing ~= nil
-          and existing.buffer == 1
-          and buf_tracked[map_key(def.mode, existing.lhs)] ~= nil
+        local prev_entry = existing and prev_tracked[map_key(def.mode, existing.lhs)] or nil
+        local is_ours = is_owned_mapping(existing, prev_entry)
 
         if existing and not is_ours and not allow_override then
           log_debug(
@@ -654,7 +677,7 @@ function M.attach(bufnr, cfg)
           local installed = get_existing_map(target_buf, def.mode, lhs)
           local resolved = (installed and installed.lhs) or lhs
 
-          buf_tracked[map_key(def.mode, resolved)] = {
+          new_tracked[map_key(def.mode, resolved)] = {
             mode = def.mode,
             lhs = resolved,
             raw_lhs = lhs,
@@ -668,8 +691,31 @@ function M.attach(bufnr, cfg)
     end
   end
 
-  if next(buf_tracked) == nil then
+  -- Detach any previously owned mappings that were removed or changed in the new config.
+  for k, old_entry in pairs(prev_tracked) do
+    if not new_tracked[k] then
+      local current = get_existing_map(target_buf, old_entry.mode, old_entry.lhs)
+      if is_owned_mapping(current, old_entry) then
+        pcall(vim.keymap.del, old_entry.mode, old_entry.lhs, { buffer = target_buf })
+      end
+    end
+  end
+
+  local grp = ensure_shortcuts_augroup()
+  pcall(vim.api.nvim_clear_autocmds, { group = grp, buffer = target_buf })
+
+  if next(new_tracked) == nil then
     attached_maps[target_buf] = nil
+  else
+    attached_maps[target_buf] = new_tracked
+    vim.api.nvim_create_autocmd("BufUnload", {
+      group = grp,
+      buffer = target_buf,
+      desc = "Nuxifier: detach buffer-local shortcuts on unload",
+      callback = function(ev)
+        M.detach(ev.buf)
+      end,
+    })
   end
 
   return any_attached
@@ -679,6 +725,10 @@ end
 ---@param bufnr integer
 function M.detach(bufnr)
   local target_buf = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  if shortcuts_augroup and vim.api.nvim_buf_is_valid(target_buf) then
+    pcall(vim.api.nvim_clear_autocmds, { group = shortcuts_augroup, buffer = target_buf })
+  end
+
   local tracked = attached_maps[target_buf]
   if not tracked then
     return
@@ -691,17 +741,8 @@ function M.detach(bufnr)
 
   for _, entry in pairs(tracked) do
     local current = get_existing_map(target_buf, entry.mode, entry.lhs)
-    if current and current.buffer == 1 then
-      local owned = false
-      if entry.callback ~= nil then
-        owned = (current.callback == entry.callback)
-      else
-        owned = (current.rhs == entry.rhs) and (current.desc == entry.desc)
-      end
-
-      if owned then
-        pcall(vim.keymap.del, entry.mode, entry.lhs, { buffer = target_buf })
-      end
+    if is_owned_mapping(current, entry) then
+      pcall(vim.keymap.del, entry.mode, entry.lhs, { buffer = target_buf })
     end
   end
 end
@@ -742,6 +783,9 @@ function M.reset()
   end
   for _, b in ipairs(bufs) do
     M.detach(b)
+  end
+  if shortcuts_augroup then
+    pcall(vim.api.nvim_clear_autocmds, { group = shortcuts_augroup })
   end
   attached_maps = {}
 end

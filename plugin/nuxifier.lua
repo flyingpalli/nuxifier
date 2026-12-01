@@ -65,8 +65,12 @@ vim.api.nvim_create_autocmd("FileType", {
     if not ok_cfg or not cfg_mod.is_configured() then
       return
     end
+    if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
+      return
+    end
     local cfg = cfg_mod.get()
-    if cfg.auto_start then
+    local buf_name = vim.api.nvim_buf_get_name(ev.buf)
+    if cfg.auto_start and buf_name ~= "" then
       require("nuxifier").start(ev.buf)
     elseif cfg.shortcuts.enabled then
       require("nuxifier.shortcuts").attach(ev.buf, cfg)

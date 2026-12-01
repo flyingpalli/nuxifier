@@ -502,7 +502,7 @@ local function check_mylatexformat_async(on_done)
     return
   end
 
-  local ok_spawn = pcall(vim.system, { "kpsewhich", "mylatexformat.ltx" }, { text = true }, function(res)
+  local ok_spawn = pcall(vim.system, { "kpsewhich", "mylatexformat.ltx" }, { text = true, timeout = 5000 }, function(res)
     local avail = (res and res.code == 0 and vim.trim(res.stdout or "") ~= "")
     mylatexformat_available = avail
     vim.schedule(function()
@@ -658,12 +658,50 @@ local function matches_marker(line, marker)
   return vim.startswith(trimmed_line, trimmed_marker .. " ") or vim.startswith(trimmed_line, trimmed_marker .. "\t")
 end
 
+local extract_dependency_refs
+local resolve_dependency_target
+
+---Check whether comment-stripped TeX text loads any package in `unsafe_set` or bibliography commands.
+---@param text string
+---@param unsafe_set table<string, boolean>
+---@return boolean
+local function text_has_unsafe_command(text, unsafe_set)
+  local pos = 1
+  local len = #text
+  while pos <= len do
+    local s, e = text:find("\\[%a]+", pos)
+    if not s then
+      break
+    end
+    local cmd = text:sub(s, e)
+    pos = e + 1
+    if not is_escaped_backslash(text, s) then
+      if cmd == "\\usepackage" or cmd == "\\RequirePackage" or cmd == "\\RequirePackageWithOptions" then
+        local inner, next_pos = parse_opt_and_brace_arg(text, pos)
+        if inner then
+          for raw_pkg in inner:gmatch("[^,]+") do
+            local pkg = vim.trim(raw_pkg):gsub("%.sty$", "")
+            if unsafe_set[pkg] then
+              return true
+            end
+          end
+          pos = next_pos
+        end
+      elseif cmd == "\\addbibresource" or cmd == "\\bibliography" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 ---Find the first line index in `1 .. (document_line - 1)` referencing an unsafe package or bibliography command.
 ---@param lines string[]
 ---@param document_line integer
 ---@param unsafe_packages string[]
+---@param root_dir string | nil
 ---@return integer | nil
-local function find_first_unsafe_line(lines, document_line, unsafe_packages)
+local function find_first_unsafe_line(lines, document_line, unsafe_packages, root_dir)
   local max_line = document_line - 1
   if max_line < 1 then
     return nil
@@ -677,6 +715,54 @@ local function find_first_unsafe_line(lines, document_line, unsafe_packages)
     end
   end
 
+  local norm_root = (type(root_dir) == "string" and root_dir ~= "") and normalize_abs(root_dir) or nil
+  local dep_memo = {}
+  local dep_walk_count = 0
+
+  ---@param abs_path string
+  ---@param visiting table<string, boolean>
+  ---@return boolean
+  local function dep_is_unsafe(abs_path, visiting)
+    if dep_memo[abs_path] ~= nil then
+      return dep_memo[abs_path]
+    end
+    if visiting[abs_path] or dep_walk_count >= MAX_DEPENDENCY_FILES then
+      return false
+    end
+    visiting[abs_path] = true
+    dep_walk_count = dep_walk_count + 1
+
+    local dep_lines = read_lines_prefer_buf(abs_path)
+    if not dep_lines or #dep_lines == 0 then
+      visiting[abs_path] = nil
+      dep_memo[abs_path] = false
+      return false
+    end
+
+    local dep_joined = join_code_with_offsets(dep_lines, #dep_lines)
+    if text_has_unsafe_command(dep_joined, unsafe_set) then
+      visiting[abs_path] = nil
+      dep_memo[abs_path] = true
+      return true
+    end
+
+    if norm_root then
+      local cur_dir = vim.fs.dirname(abs_path)
+      for _, ref in ipairs(extract_dependency_refs(dep_lines)) do
+        local resolved = resolve_dependency_target(norm_root, cur_dir, ref)
+        if resolved and dep_is_unsafe(resolved, visiting) then
+          visiting[abs_path] = nil
+          dep_memo[abs_path] = true
+          return true
+        end
+      end
+    end
+
+    visiting[abs_path] = nil
+    dep_memo[abs_path] = false
+    return false
+  end
+
   local joined, line_starts = join_code_with_offsets(lines, max_line)
   local first_line = nil
 
@@ -687,7 +773,7 @@ local function find_first_unsafe_line(lines, document_line, unsafe_packages)
     end
   end
 
-  -- 1. Check \usepackage and \RequirePackage (including multi-line options and comma lists).
+  -- Check direct and transitive (\input / local .sty / .cls) unsafe packages and bibliography commands.
   local pos = 1
   local len = #joined
   while pos <= len do
@@ -701,17 +787,70 @@ local function find_first_unsafe_line(lines, document_line, unsafe_packages)
       if cmd == "\\usepackage" or cmd == "\\RequirePackage" or cmd == "\\RequirePackageWithOptions" then
         local inner, next_pos = parse_opt_and_brace_arg(joined, pos)
         if inner then
+          local cmd_line = offset_to_line(line_starts, s)
           for raw_pkg in inner:gmatch("[^,]+") do
             local pkg = vim.trim(raw_pkg):gsub("%.sty$", "")
             if unsafe_set[pkg] then
-              record_line(offset_to_line(line_starts, s))
+              record_line(cmd_line)
               break
+            elseif norm_root and pkg ~= "" then
+              local resolved = resolve_dependency_target(norm_root, norm_root, { kind = "sty", target = pkg })
+              if resolved and dep_is_unsafe(resolved, {}) then
+                record_line(cmd_line)
+                break
+              end
             end
           end
           pos = next_pos
         end
       elseif cmd == "\\addbibresource" or cmd == "\\bibliography" then
         record_line(offset_to_line(line_starts, s))
+      elseif norm_root and (cmd == "\\input" or cmd == "\\include" or cmd == "\\InputIfFileExists") then
+        local cmd_line = offset_to_line(line_starts, s)
+        local p = pos
+        while p <= len and joined:sub(p, p):match("%s") do
+          p = p + 1
+        end
+        local target_arg = nil
+        if p <= len and joined:sub(p, p) == "{" then
+          local _, close_brace = joined:find("%b{}", p)
+          if close_brace then
+            target_arg = vim.trim(joined:sub(p + 1, close_brace - 1))
+            pos = close_brace + 1
+          end
+        elseif cmd == "\\input" and p <= len then
+          if joined:sub(p, p) == '"' then
+            local close_q = joined:find('"', p + 1, true)
+            if close_q then
+              target_arg = vim.trim(joined:sub(p + 1, close_q - 1))
+              pos = close_q + 1
+            end
+          else
+            local raw = joined:match("^([^%s{}\\]+)", p)
+            if raw and raw ~= "" then
+              target_arg = raw
+              pos = p + #raw
+            end
+          end
+        end
+        if target_arg and target_arg ~= "" then
+          local resolved = resolve_dependency_target(norm_root, norm_root, { kind = "tex", target = target_arg })
+          if resolved and dep_is_unsafe(resolved, {}) then
+            record_line(cmd_line)
+          end
+        end
+      elseif norm_root and (cmd == "\\documentclass" or cmd == "\\LoadClass" or cmd == "\\LoadClassWithOptions") then
+        local inner, next_pos = parse_opt_and_brace_arg(joined, pos)
+        if inner then
+          local cls = vim.trim(inner)
+          if cls ~= "" then
+            local resolved = resolve_dependency_target(norm_root, norm_root, { kind = "cls", target = cls })
+            if resolved and dep_is_unsafe(resolved, {}) then
+              record_line(offset_to_line(line_starts, s))
+            end
+          end
+          pos = next_pos
+        end
       end
     end
   end
@@ -786,7 +925,7 @@ local function analyze_structure(project, lines, cfg)
     if marker_line then
       split_line = marker_line + 1
     else
-      local unsafe_line = find_first_unsafe_line(src_lines, document_line, preamble_cfg.unsafe_packages)
+      local unsafe_line = find_first_unsafe_line(src_lines, document_line, preamble_cfg.unsafe_packages, project.root_dir)
       if unsafe_line then
         split_line = unsafe_line
       end
@@ -832,7 +971,7 @@ end
 ---Extract local dependency reference candidates from TeX source lines.
 ---@param lines string[]
 ---@return { kind: "tex" | "sty" | "cls", target: string }[]
-local function extract_dependency_refs(lines)
+extract_dependency_refs = function(lines)
   local refs = {}
   if type(lines) ~= "table" or #lines == 0 then
     return refs
@@ -853,7 +992,7 @@ local function extract_dependency_refs(lines)
     if not is_escaped_backslash(joined, s) then
       if cmd == "\\input" or cmd == "\\include" or cmd == "\\InputIfFileExists" then
         local p = pos
-        while p <= len and joined:sub(p, p):match("[ \t]") do
+        while p <= len and joined:sub(p, p):match("%s") do
           p = p + 1
         end
         if p <= len and joined:sub(p, p) == "{" then
@@ -916,7 +1055,7 @@ end
 ---@param current_dir string
 ---@param ref { kind: "tex" | "sty" | "cls", target: string }
 ---@return string | nil
-local function resolve_dependency_target(root_dir, current_dir, ref)
+resolve_dependency_target = function(root_dir, current_dir, ref)
   local target = vim.trim(ref.target or "")
   if target == "" then
     return nil
@@ -1246,17 +1385,18 @@ function M.ensure_format(project, ws, plan, cfg, on_done)
   }
 
   local function kill_process_group()
+    close_handle(handle.timeout_timer)
+    handle.timeout_timer = nil
+
     if handle.exited or handle.kill_initiated then
       return
     end
-    handle.kill_initiated = true
-    close_handle(handle.timeout_timer)
-    handle.timeout_timer = nil
 
     local pid = handle.pid
     if type(pid) ~= "number" or pid <= 1 then
       return
     end
+    handle.kill_initiated = true
 
     local ok_term, _, err_name = vim.uv.kill(-pid, "sigterm")
     if not ok_term and err_name == "ESRCH" then
@@ -1407,7 +1547,11 @@ function M.ensure_format(project, ws, plan, cfg, on_done)
         local main_norm = normalize_abs(project.main_tex)
         local main_input = (ws.shadowed_files and ws.shadowed_files[main_norm]) or project.main_tex
         table.insert(cmd, "mylatexformat.ltx")
-        table.insert(cmd, main_input)
+        if main_input:find("%s") and not (vim.startswith(main_input, '"') and vim.endswith(main_input, '"')) then
+          table.insert(cmd, '"' .. main_input .. '"')
+        else
+          table.insert(cmd, main_input)
+        end
       else
         table.insert(cmd, "dump_preamble.tex")
       end

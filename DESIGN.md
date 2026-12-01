@@ -39,7 +39,7 @@ Empirical measurements in `/dev/shm`:
 ## 2. Module Boundaries and Data Flow
 
 ```text
-Neovim Events (TextChanged, BufWritePost, :Nuxifier*)
+Neovim Events (TextChanged, optional TextChangedI via compile_in_insert, BufWritePost, :Nuxifier*)
         |
         v
   [init.lua] <---> [config.lua]          [shortcuts.lua] (opt-in buffer keymaps)
@@ -105,7 +105,7 @@ Certain TeX classes and packages fail or drop PDF resources across `\dump`:
 Strategy in `preamble.mode = "auto"` (default):
 1. Class check: if `\documentclass` matches `preamble.unsafe_classes` (default `beamer`, `standalone`), mark `supported = false` and skip dumping.
 2. Explicit marker: if the user writes `preamble.marker` (default `% !nuxifier-endofdump`) before `\begin{document}`, set `split_line` to the line immediately after the marker. This lets users opt into dumping `tikz` or `biblatex` when their document does not use features that break `\dump`.
-3. Automatic prefix split: scan lines before `\begin{document}` in order without reordering packages (reordering breaks package load invariants). Place `split_line` immediately before the first line referencing any package in `preamble.unsafe_packages` or `\addbibresource` / `\bibliography`.
+3. Automatic prefix split: scan lines before `\begin{document}` in order without reordering packages (reordering breaks package load invariants). Place `split_line` immediately before the first line referencing any package in `preamble.unsafe_packages`, `\addbibresource` / `\bibliography`, or a local `\input` / `.sty` / `.cls` dependency that transitively loads an unsafe package or bibliography directive.
 4. Minimum gain check: if fewer than `preamble.min_safe_lines` non-comment lines precede `split_line`, skip dumping.
 5. Dump command: write `dumped_lines` followed by `\dump` into a staging subdirectory under `fmt/<hash>/` and run asynchronously:
    ```text
@@ -163,7 +163,7 @@ When the resolved engine is `lualatex` or `xelatex`:
 - `BIBINPUTS=<src_dir>//:<root_dir>//:`
 - `BSTINPUTS=<src_dir>//:<root_dir>//:`
 
-Putting `<src_dir>//` before `<root_dir>//` lets unsaved Neovim buffers shadow their on-disk counterparts (including `\input` subfiles, local `.sty`, and `.bib` edits), while untouched figures, PDFs, datasets, and bibliography files resolve directly from `<root_dir>//` without copying project folders. The trailing `:` appends standard TeX Live search paths.
+Putting `<src_dir>//` before `<root_dir>//` lets unsaved Neovim buffers shadow their on-disk counterparts (including `\input` subfiles, local `.sty`, and `.bib` edits), while untouched figures, PDFs, datasets, and bibliography files resolve directly from `<root_dir>//` without copying project folders. The trailing `:` appends standard TeX Live search paths (and is preserved even when `TEXINPUTS`, `BIBINPUTS`, or `BSTINPUTS` is already set in the parent environment without an empty kpathsea path segment).
 
 ### Unsaved Buffer Sync and `\include` Safety
 - Before every compile, `shadow.sync_buffers(ws)` scans loaded Neovim buffers under `root_dir`.
@@ -193,7 +193,7 @@ Each `project_hash` owns one state record in `compiler.lua`:
 - Process-group isolation and cleanup:
   - Launch subprocesses with `vim.system(cmd, { cwd = ..., env = ..., text = true, detach = true })` (on Linux, `libuv` `UV_PROCESS_DETACHED` calls `setsid()`, placing the child in its own process group `pgid == pid`).
   - Cancellation calls `vim.uv.kill(-pid, "sigterm")`, starts a `compiler.cancel_grace_ms` (default `150 ms`) timer, and sends `vim.uv.kill(-pid, "sigkill")` if the process has not exited.
-  - A `VimLeavePre` autocmd calls `compiler.cancel_all()` so orphaned `pdflatex` or `biber` processes never outlive Neovim.
+  - A persistent `VimLeavePre` autocmd calls `compiler.shutdown()` (synchronously escalating `SIGTERM` to `SIGKILL` when active child PIDs exist) before cleaning up tracked shadow workspaces when `shadow.cleanup_on_exit = true`, so orphaned `pdflatex` or `biber` processes and partial directory deletions never outlive Neovim.
 - Multi-pass bibliography and cross-reference pipeline (full builds only):
   1. Run engine pass 1.
   2. If `compiler.bib_tool ~= "none"` and `.bcf` (for `biber`) or `\bibdata` in `.aux` (for `bibtex`) changed hash compared to the previous bibliography run, execute `biber --output-directory <build_dir> <jobname>` with `cwd = <build_dir>` and `BIBINPUTS`/`BSTINPUTS` from `shadow.build_env(ws)` (passing `--input-directory <root_dir>` causes Biber 2.18 to look for `<jobname>.bcf` in `<root_dir>` instead of `<build_dir>`, whereas `cwd = <build_dir>` with `BIBINPUTS` resolves shadowed `.bib` files in `<src_dir>` before `<root_dir>`), or `bibtex` with `cwd = <build_dir>` and `BIBINPUTS`/`BSTINPUTS` set.

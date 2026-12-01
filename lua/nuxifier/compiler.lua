@@ -509,10 +509,16 @@ end
 ---@param live_pdf string
 ---@param root_pdf string | nil
 ---@param cb fun(ok: boolean, err: string | nil)
-local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb)
+---@param is_cancelled (fun(): boolean) | nil
+local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb, is_cancelled)
   validate_pdf_async(build_pdf, function(ok_val, val_err)
     if not ok_val then
       cb(false, val_err)
+      return
+    end
+
+    if is_cancelled and is_cancelled() then
+      cb(false, "cancelled")
       return
     end
 
@@ -531,6 +537,18 @@ local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb)
     local build_synctex = synctex_path_for(build_pdf)
     local live_synctex = synctex_path_for(live_pdf)
 
+    local function abort_if_cancelled()
+      if is_cancelled and is_cancelled() then
+        vim.uv.fs_unlink(tmp_pdf, function()
+          vim.schedule(function()
+            cb(false, "cancelled")
+          end)
+        end)
+        return true
+      end
+      return false
+    end
+
     local function finish_root_sync()
       if type(root_pdf) ~= "string" or root_pdf == "" then
         cb(true, nil)
@@ -540,6 +558,9 @@ local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb)
     end
 
     local function swap_pdf_then_root()
+      if abort_if_cancelled() then
+        return
+      end
       vim.uv.fs_rename(tmp_pdf, live_pdf, function(ren_err)
         if ren_err then
           vim.uv.fs_unlink(tmp_pdf, function()
@@ -564,18 +585,28 @@ local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb)
         return
       end
 
+      if abort_if_cancelled() then
+        return
+      end
+
       if not build_synctex or not live_synctex then
         swap_pdf_then_root()
         return
       end
 
       vim.uv.fs_stat(build_synctex, function(st_err, st)
+        if abort_if_cancelled() then
+          return
+        end
         if st_err or not st or st.type ~= "file" or st.size <= 0 then
           swap_pdf_then_root()
           return
         end
 
         vim.schedule(function()
+          if abort_if_cancelled() then
+            return
+          end
           atomic_copy_rename_async(build_synctex, live_synctex, function(sync_ok, sync_err)
             if not sync_ok then
               vim.uv.fs_unlink(tmp_pdf, function()
@@ -873,7 +904,7 @@ local function compute_bib_signature_async(ws, project, cfg, cb)
   local function sha256_chunks(chunks)
     local encoded = {}
     for _, chunk in ipairs(chunks) do
-      local safe = tostring(chunk):gsub("%z", "\\x00")
+      local safe = tostring(chunk):gsub("\\", "\\\\"):gsub("%z", "\\x00")
       table.insert(encoded, string.format("%d:%s", #safe, safe))
     end
     return vim.fn.sha256(table.concat(encoded, "|"))
@@ -1024,6 +1055,7 @@ local function snapshot_entry(entry)
     last_diagnostics = vim.deepcopy(entry.last_diagnostics or {}),
     last_log_path = entry.last_log_path,
     last_sync_meta = entry.last_sync_meta and vim.deepcopy(entry.last_sync_meta) or nil,
+    ws_base_dir = (entry.ws and entry.ws.base_dir) or nil,
   }
 end
 
@@ -1110,17 +1142,21 @@ end
 ---@param step table
 ---@param grace_ms integer
 local function kill_step_process_group(step, grace_ms)
-  if not step or step.exited or step.kill_initiated then
+  if not step then
     return
   end
-  step.kill_initiated = true
   close_handle(step.timeout_timer)
   step.timeout_timer = nil
+
+  if step.exited or step.kill_initiated then
+    return
+  end
 
   local pid = step.pid
   if type(pid) ~= "number" or pid <= 1 then
     return
   end
+  step.kill_initiated = true
 
   local ok_term, _, err_name = vim.uv.kill(-pid, "sigterm")
   if not ok_term and err_name == "ESRCH" then
@@ -1286,11 +1322,40 @@ local function build_engine_cmd(run)
     table.insert(cmd, "-fmt=" .. run.fmt_path)
   end
   local has_shell_escape = false
+  local has_interaction = false
+  local has_file_line_error = false
+  local has_halt_on_error = false
+  local has_synctex = false
   for _, arg in ipairs(run.cfg.compiler.extra_args or {}) do
     if arg == "-shell-escape" or arg == "--shell-escape" then
       has_shell_escape = true
+    elseif vim.startswith(arg, "-interaction=") or vim.startswith(arg, "--interaction=") then
+      has_interaction = true
+    elseif
+      arg == "-file-line-error"
+      or arg == "--file-line-error"
+      or arg == "-no-file-line-error"
+      or arg == "--no-file-line-error"
+    then
+      has_file_line_error = true
+    elseif arg == "-halt-on-error" or arg == "--halt-on-error" then
+      has_halt_on_error = true
+    elseif vim.startswith(arg, "-synctex=") or vim.startswith(arg, "--synctex=") then
+      has_synctex = true
     end
     table.insert(cmd, arg)
+  end
+  if not has_synctex and run.cfg.synctex and run.cfg.synctex.enabled ~= false then
+    table.insert(cmd, "-synctex=1")
+  end
+  if not has_interaction then
+    table.insert(cmd, "-interaction=nonstopmode")
+  end
+  if not has_file_line_error then
+    table.insert(cmd, "-file-line-error")
+  end
+  if not has_halt_on_error then
+    table.insert(cmd, "-halt-on-error")
   end
   if run.cfg.compiler.shell_escape and not has_shell_escape then
     table.insert(cmd, "-shell-escape")
@@ -1534,6 +1599,8 @@ local function finish_run(entry, run, outcome)
     line_offset = run.line_offset or 0,
     source_override = run.source_override,
     synthetic_file = run.synthetic_file,
+    slice_start_line = run.partial_slice and run.partial_slice.start_line or nil,
+    slice_end_line = run.partial_slice and run.partial_slice.end_line or nil,
   }
 
   ---@param final_outcome { ok: boolean, cancelled: boolean, exit_code: integer, pdf_updated: boolean }
@@ -1617,7 +1684,7 @@ local function finish_run(entry, run, outcome)
 
   ---@param tex_items NuxifierDiagnosticItem[]
   local function publish_and_finalize(tex_items)
-    if run.cancelled then
+    if run.cancelled or states[entry.project.project_hash] ~= entry then
       finalize({
         ok = false,
         cancelled = true,
@@ -1825,16 +1892,20 @@ local function start_run(entry, req, callbacks)
       return
     end
 
-    stage_and_swap_pdf_async(run.build_pdf, run.live_pdf, run.root_pdf, function(ok_swap)
-      if run.cancelled then
-        finish_run(entry, run, {
-          ok = false,
-          cancelled = true,
-          exit_code = -1,
-          pdf_updated = false,
-        })
-        return
-      end
+    stage_and_swap_pdf_async(
+      run.build_pdf,
+      run.live_pdf,
+      run.root_pdf,
+      function(ok_swap)
+        if run.cancelled then
+          finish_run(entry, run, {
+            ok = false,
+            cancelled = true,
+            exit_code = -1,
+            pdf_updated = false,
+          })
+          return
+        end
 
       if not ok_swap then
         finish_run(entry, run, {
@@ -1862,7 +1933,11 @@ local function start_run(entry, req, callbacks)
         exit_code = 0,
         pdf_updated = true,
       })
-    end)
+    end,
+      function()
+        return run.cancelled
+      end
+    )
   end
 
   local run_engine_pass
@@ -2283,7 +2358,7 @@ end
 ---@param entry table
 local function cancel_stale_draft_if_active(entry)
   local active = entry.active_run
-  if active and not active.cancelled and active.req.trigger == "edit" then
+  if active and not active.cancelled and not active.finishing and active.req.trigger == "edit" then
     active.cancelled = true
     if active.current_step and not active.current_step.exited then
       active.current_step.kill()
@@ -2301,7 +2376,7 @@ local function register_vim_leave_cleanup()
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      M.cancel_all()
+      M.shutdown()
     end,
   })
 end
@@ -2442,7 +2517,7 @@ function M.cancel(project_hash)
   return did_cancel
 end
 
----Cancel all active builds across all projects (intended for VimLeavePre).
+---Cancel all active builds across all projects.
 function M.cancel_all()
   local hashes = {}
   for hash in pairs(states) do
@@ -2450,6 +2525,56 @@ function M.cancel_all()
   end
   for _, hash in ipairs(hashes) do
     M.cancel(hash)
+  end
+end
+
+---Synchronously terminate all active compiler process groups (intended for VimLeavePre before exit cleanup).
+function M.shutdown()
+  local pids = {}
+  for _, entry in pairs(states) do
+    local step = entry.active_run and entry.active_run.current_step or nil
+    if step and not step.exited and type(step.pid) == "number" and step.pid > 1 then
+      table.insert(pids, step.pid)
+    end
+  end
+
+  M.cancel_all()
+
+  if #pids == 0 then
+    return
+  end
+
+  local function any_alive()
+    for _, pid in ipairs(pids) do
+      if vim.uv.kill(-pid, 0) == 0 or vim.uv.kill(pid, 0) == 0 then
+        return true
+      end
+    end
+    return false
+  end
+
+  if not any_alive() then
+    return
+  end
+
+  local cfg = config.get()
+  local grace_ms = math.min(200, math.max(0, (cfg.compiler and cfg.compiler.cancel_grace_ms) or 150))
+  if grace_ms > 0 then
+    vim.wait(grace_ms, function()
+      return not any_alive()
+    end, 10)
+  end
+
+  if any_alive() then
+    for _, pid in ipairs(pids) do
+      local ok_kill, _, kerr = vim.uv.kill(-pid, "sigkill")
+      if not ok_kill and kerr == "ESRCH" then
+        pcall(vim.uv.kill, pid, "sigkill")
+      end
+    end
+    vim.wait(60, function()
+      return not any_alive()
+    end, 10)
   end
 end
 

@@ -625,6 +625,28 @@ function M.inverse_search(file, line, col)
   if target_win then
     vim.api.nvim_set_current_win(target_win)
   else
+    local function is_normal_edit_win(win)
+      if not vim.api.nvim_win_is_valid(win) then
+        return false
+      end
+      local ok_cfg, wcfg = pcall(vim.api.nvim_win_get_config, win)
+      if ok_cfg and type(wcfg) == "table" and type(wcfg.relative) == "string" and wcfg.relative ~= "" then
+        return false
+      end
+      local b = vim.api.nvim_win_get_buf(win)
+      return vim.api.nvim_buf_is_valid(b) and vim.bo[b].buftype == ""
+    end
+
+    local cur_w = vim.api.nvim_get_current_win()
+    if not is_normal_edit_win(cur_w) then
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if is_normal_edit_win(win) then
+          vim.api.nvim_set_current_win(win)
+          break
+        end
+      end
+    end
+
     local existing_buf = nil
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do
       if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then

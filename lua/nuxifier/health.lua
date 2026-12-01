@@ -77,13 +77,17 @@ local function check_neovim()
   end
 end
 
-local function check_tex_toolchain()
+local function check_tex_toolchain(cfg)
   vim.health.start("nuxifier: TeX Live toolchain")
 
-  check_binary("pdflatex", "pdfLaTeX", "error", { "--version" }, "Install TeX Live (e.g. texlive-latex-base)")
+  local pdf_sev = (cfg.compiler.engine == "pdflatex" or cfg.compiler.engine == "auto") and "error" or "warn"
+  local lua_sev = (cfg.compiler.engine == "lualatex") and "error" or "info"
+  local xe_sev = (cfg.compiler.engine == "xelatex") and "error" or "info"
+
+  check_binary("pdflatex", "pdfLaTeX", pdf_sev, { "--version" }, "Install TeX Live (e.g. texlive-latex-base)")
   check_binary("pdftex", "pdfTeX", "warn", { "--version" }, "Required for .fmt preamble precompilation")
-  check_binary("lualatex", "LuaLaTeX", "info", { "--version" })
-  check_binary("xelatex", "XeLaTeX", "info", { "--version" })
+  check_binary("lualatex", "LuaLaTeX", lua_sev, { "--version" }, "Install texlive-luatex when compiler.engine = 'lualatex'")
+  check_binary("xelatex", "XeLaTeX", xe_sev, { "--version" }, "Install texlive-xetex when compiler.engine = 'xelatex'")
   check_binary("biber", "Biber", "warn", { "--version" }, "Install biber for biblatex bibliography support")
   check_binary("bibtex", "BibTeX", "warn", { "--version" }, "Install bibtex for BibTeX bibliography support")
   check_binary("synctex", "SyncTeX CLI", "warn", { "help" }, "Install synctex for SyncTeX query diagnostics")
@@ -120,8 +124,24 @@ local function check_viewer_and_ipc(cfg)
         "Install libglib2.0-bin or dbus-bin for Zathura D-Bus IPC",
       })
     end
-  else
+
+    local display = vim.env.DISPLAY or vim.env.WAYLAND_DISPLAY
+    if type(display) == "string" and display ~= "" then
+      vim.health.ok("Graphical display session detected: " .. display)
+    else
+      vim.health.info("No DISPLAY or WAYLAND_DISPLAY set (expected in headless sessions)")
+    end
+
+    local dbus_addr = vim.env.DBUS_SESSION_BUS_ADDRESS
+    if type(dbus_addr) == "string" and dbus_addr ~= "" then
+      vim.health.ok("D-Bus session bus active")
+    else
+      vim.health.info("DBUS_SESSION_BUS_ADDRESS not set (Zathura duplicate-window check requires D-Bus)")
+    end
+  elseif cfg.viewer.name == "none" then
     vim.health.info("Viewer integration disabled by config")
+  else
+    vim.health.info("Custom viewer adapter configured: " .. tostring(cfg.viewer.name))
   end
 
   if vim.v.servername and vim.v.servername ~= "" then
@@ -134,7 +154,13 @@ end
 local function check_shadow_storage(cfg)
   vim.health.start("nuxifier: Shadow workspace storage")
 
-  local shm_root = "/dev/shm"
+  if not cfg.shadow.prefer_shm then
+    vim.health.info("shadow.prefer_shm is false (using fallback cache directory)")
+  end
+
+  local shm_dir = cfg.shadow.shm_dir or "/dev/shm/nuxifier-nvim"
+  local shm_stat = vim.uv.fs_stat(shm_dir)
+  local shm_root = (shm_stat and shm_stat.type == "directory") and shm_dir or (vim.fs.dirname(shm_dir) or "/dev/shm")
   local stat = vim.uv.fs_stat(shm_root)
   local writable = stat and stat.type == "directory" and vim.uv.fs_access(shm_root, "RWX")
   if writable then
@@ -181,11 +207,12 @@ local function check_plugin_state(cfg)
 
   vim.health.info(
     string.format(
-      "Engine=%s, Preamble=%s (%s), Partial=%s, Shortcuts=%s",
+      "Engine=%s, Preamble=%s (%s), Partial=%s, CompileInInsert=%s, Shortcuts=%s",
       cfg.compiler.engine,
       tostring(cfg.preamble.enabled),
       cfg.preamble.mode,
       tostring(cfg.partial.enabled),
+      tostring(cfg.compile_in_insert),
       tostring(cfg.shortcuts.enabled)
     )
   )
@@ -207,7 +234,7 @@ end
 function M.check()
   local cfg = config.get()
   check_neovim()
-  check_tex_toolchain()
+  check_tex_toolchain(cfg)
   check_viewer_and_ipc(cfg)
   check_shadow_storage(cfg)
   check_plugin_state(cfg)
