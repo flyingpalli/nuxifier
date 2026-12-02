@@ -9,6 +9,7 @@ local root = require("nuxifier.root")
 local shadow = require("nuxifier.shadow")
 local shortcuts = require("nuxifier.shortcuts")
 local synctex = require("nuxifier.synctex")
+local template = require("nuxifier.template")
 local viewer = require("nuxifier.viewer")
 
 local orig_vim_system = vim.system
@@ -431,6 +432,7 @@ compiler.set_state_listener(function(project, snap)
     project_last_handled_run = {}
     reset_generation = reset_generation + 1
     synctex.reset()
+    template.reset()
     return
   end
   apply_compiler_snapshot(project, snap)
@@ -731,6 +733,12 @@ local function ensure_bootstrap_autocmd()
       end
       local cfg = config.get()
       local buf_name = vim.api.nvim_buf_get_name(ev.buf)
+      if buf_name ~= "" then
+        local _, tpl_err = template.maybe_apply(ev.buf, cfg)
+        if tpl_err and cfg.log_level ~= "error" then
+          vim.notify("nuxifier: " .. tostring(tpl_err), vim.log.levels.WARN)
+        end
+      end
       if cfg.auto_start and buf_name ~= "" then
         M.start(ev.buf)
       elseif cfg.shortcuts.enabled then
@@ -739,15 +747,22 @@ local function ensure_bootstrap_autocmd()
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufReadPost", {
+  vim.api.nvim_create_autocmd({ "BufNewFile", "BufReadPost" }, {
     group = bootstrap_group,
     pattern = { "*.tex", "*.ltx", "*.sty", "*.cls", "*.bib", "*.tikz", "*.pgf" },
-    desc = "Nuxifier: publish cached build diagnostics on newly opened project files",
+    desc = "Nuxifier: apply starter template on empty main.tex and publish cached diagnostics",
     callback = function(ev)
       if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
         return
       end
-      if next(project_diagnostics) == nil then
+      if config.is_configured() then
+        local cfg = config.get()
+        local _, tpl_err = template.maybe_apply(ev.buf, cfg)
+        if tpl_err and cfg.log_level ~= "error" then
+          vim.notify("nuxifier: " .. tostring(tpl_err), vim.log.levels.WARN)
+        end
+      end
+      if ev.event ~= "BufReadPost" or next(project_diagnostics) == nil then
         return
       end
       local cfg = config.get()
@@ -866,10 +881,16 @@ function M.setup(opts)
     end
   end
 
-  if cfg.auto_start or cfg.shortcuts.enabled then
+  if cfg.auto_start or cfg.shortcuts.enabled or (cfg.template and cfg.template.enabled) then
     local cur_buf = vim.api.nvim_get_current_buf()
     if vim.api.nvim_buf_is_valid(cur_buf) and vim.bo[cur_buf].buftype == "" and is_tex_buffer(cur_buf) then
       local name = vim.api.nvim_buf_get_name(cur_buf)
+      if name ~= "" then
+        local _, tpl_err = template.maybe_apply(cur_buf, cfg)
+        if tpl_err and cfg.log_level ~= "error" then
+          vim.notify("nuxifier: " .. tostring(tpl_err), vim.log.levels.WARN)
+        end
+      end
       if cfg.auto_start and name ~= "" then
         M.start(cur_buf)
       elseif cfg.shortcuts.enabled then
@@ -922,6 +943,11 @@ function M.start(bufnr)
     return false, msg
   end
 
+  local _, tpl_err = template.maybe_apply(target_buf, cfg)
+  if tpl_err and cfg.log_level ~= "error" then
+    vim.notify("nuxifier: " .. tostring(tpl_err), vim.log.levels.WARN)
+  end
+
   local project, err = root.detect(target_buf, cfg)
   if not project then
     local msg = tostring(err or "no LaTeX project found")
@@ -932,11 +958,53 @@ function M.start(bufnr)
   local hash = project.project_hash
   local st = ensure_project_status(project, cfg)
 
+  local function maybe_run_template_build()
+    if template.consume_initial_build(target_buf) then
+      ---@type NuxifierBuildRequest
+      local init_req = {
+        mode = "full",
+        rebuild_preamble = false,
+        sync_to_root = false,
+        fast_initial = true,
+        bufnr = target_buf,
+        cursor_line = get_buffer_cursor_line(target_buf),
+        trigger = "edit",
+      }
+      compiler.run_now(project, init_req, function(res)
+        local live = active_projects[hash]
+        local snap = compiler.get_state(hash)
+        if
+          res
+          and res.ok
+          and live
+          and not res.used_fmt
+          and snap
+          and not snap.has_active_run
+          and not snap.has_timer
+          and snap.pending_req == nil
+        then
+          local cur_cfg = config.get()
+          if cur_cfg.preamble and cur_cfg.preamble.enabled and cur_cfg.preamble.mode ~= "off" then
+            compiler.schedule(live.project, {
+              mode = "full",
+              rebuild_preamble = false,
+              sync_to_root = false,
+              bufnr = target_buf,
+              cursor_line = get_buffer_cursor_line(target_buf),
+              trigger = "edit",
+            })
+          end
+        end
+      end)
+    end
+  end
+
   local existing = active_projects[hash]
   if existing then
     existing.project = project
     attach_buffer_to_session(existing, target_buf, cfg)
     st.active = true
+    maybe_run_template_build()
     return true, nil
   end
 
@@ -981,6 +1049,8 @@ function M.start(bufnr)
       attach_buffer_to_session(session, b, cfg)
     end
   end
+
+  maybe_run_template_build()
 
   return true, nil
 end

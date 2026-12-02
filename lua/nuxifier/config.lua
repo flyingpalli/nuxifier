@@ -70,6 +70,12 @@
 ---@field respect_vimtex boolean
 ---@field override_vimtex_keymaps boolean
 
+---@class NuxifierTemplateConfig
+---@field enabled boolean
+---@field path string | nil
+---@field filename string
+---@field require_empty_dir boolean
+
 ---@class NuxifierConfig
 ---@field auto_start boolean
 ---@field compile_in_insert boolean
@@ -85,6 +91,7 @@
 ---@field diagnostics NuxifierDiagnosticsConfig
 ---@field shortcuts NuxifierShortcutsConfig
 ---@field coexistence NuxifierCoexistenceConfig
+---@field template NuxifierTemplateConfig
 
 local M = {}
 
@@ -183,6 +190,12 @@ M.defaults = {
     respect_vimtex = true,
     override_vimtex_keymaps = false,
   },
+  template = {
+    enabled = false,
+    path = nil,
+    filename = "main.tex",
+    require_empty_dir = true,
+  },
 }
 
 ---@type NuxifierConfig | nil
@@ -277,6 +290,7 @@ function M.validate(cfg)
   check(check_type(cfg.diagnostics, "table", "diagnostics"))
   check(check_type(cfg.shortcuts, "table", "shortcuts"))
   check(check_type(cfg.coexistence, "table", "coexistence"))
+  check(check_type(cfg.template, "table", "template"))
 
   if first_err then
     return false, first_err
@@ -349,6 +363,17 @@ function M.validate(cfg)
   -- coexistence
   check(check_type(cfg.coexistence.respect_vimtex, "boolean", "coexistence.respect_vimtex"))
   check(check_type(cfg.coexistence.override_vimtex_keymaps, "boolean", "coexistence.override_vimtex_keymaps"))
+
+  -- template
+  check(check_type(cfg.template.enabled, "boolean", "template.enabled"))
+  if cfg.template.path ~= nil then
+    check(check_type(cfg.template.path, "string", "template.path"))
+  end
+  check(check_type(cfg.template.filename, "string", "template.filename"))
+  if type(cfg.template.filename) == "string" and cfg.template.filename == "" then
+    check("template.filename: must be non-empty")
+  end
+  check(check_type(cfg.template.require_empty_dir, "boolean", "template.require_empty_dir"))
 
   if first_err then
     return false, first_err

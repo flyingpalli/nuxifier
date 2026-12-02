@@ -11,6 +11,7 @@ local shadow = require("nuxifier.shadow")
 ---@field mode "full" | "partial"
 ---@field rebuild_preamble boolean | nil
 ---@field sync_to_root boolean | nil
+---@field fast_initial boolean | nil
 ---@field bufnr integer | nil
 ---@field cursor_line integer | nil
 ---@field trigger "edit" | "save" | "manual"
@@ -504,6 +505,140 @@ local function atomic_copy_rename_async(src, dst, cb)
   end)
 end
 
+---Synchronously check whether two regular files exist and contain identical bytes.
+---@param path_a string
+---@param path_b string
+---@return boolean
+local function files_equal_sync(path_a, path_b)
+  local st_a = vim.uv.fs_stat(path_a)
+  if not st_a or st_a.type ~= "file" then
+    return false
+  end
+  local st_b = vim.uv.fs_stat(path_b)
+  if not st_b or st_b.type ~= "file" or st_a.size ~= st_b.size then
+    return false
+  end
+  if st_a.size == 0 then
+    return true
+  end
+
+  local fd_a = vim.uv.fs_open(path_a, "r", FILE_MODE)
+  if not fd_a then
+    return false
+  end
+  local fd_b = vim.uv.fs_open(path_b, "r", FILE_MODE)
+  if not fd_b then
+    pcall(vim.uv.fs_close, fd_a)
+    return false
+  end
+
+  local equal = true
+  local offset = 0
+  local total = st_a.size
+  while offset < total do
+    local to_read = math.min(READ_CHUNK_SIZE, total - offset)
+    local chunk_a = vim.uv.fs_read(fd_a, to_read, offset)
+    if not chunk_a or #chunk_a == 0 then
+      equal = false
+      break
+    end
+    local chunk_b = vim.uv.fs_read(fd_b, #chunk_a, offset)
+    if chunk_b ~= chunk_a then
+      equal = false
+      break
+    end
+    offset = offset + #chunk_a
+  end
+
+  pcall(vim.uv.fs_close, fd_a)
+  pcall(vim.uv.fs_close, fd_b)
+  return equal
+end
+
+---Asynchronously check whether two regular files exist and contain identical bytes.
+---@param path_a string
+---@param path_b string
+---@param cb fun(equal: boolean)
+local function files_equal_async(path_a, path_b, cb)
+  vim.uv.fs_stat(path_a, function(err_a, st_a)
+    if err_a or not st_a or st_a.type ~= "file" then
+      vim.schedule(function()
+        cb(false)
+      end)
+      return
+    end
+    vim.uv.fs_stat(path_b, function(err_b, st_b)
+      if err_b or not st_b or st_b.type ~= "file" or st_a.size ~= st_b.size then
+        vim.schedule(function()
+          cb(false)
+        end)
+        return
+      end
+      local total = st_a.size
+      if total == 0 then
+        vim.schedule(function()
+          cb(true)
+        end)
+        return
+      end
+
+      vim.uv.fs_open(path_a, "r", FILE_MODE, function(open_err_a, fd_a)
+        if open_err_a or not fd_a then
+          vim.schedule(function()
+            cb(false)
+          end)
+          return
+        end
+        vim.uv.fs_open(path_b, "r", FILE_MODE, function(open_err_b, fd_b)
+          if open_err_b or not fd_b then
+            vim.uv.fs_close(fd_a, function()
+              vim.schedule(function()
+                cb(false)
+              end)
+            end)
+            return
+          end
+
+          local function finish(equal)
+            vim.uv.fs_close(fd_a, function()
+              vim.uv.fs_close(fd_b, function()
+                vim.schedule(function()
+                  cb(equal)
+                end)
+              end)
+            end)
+          end
+
+          local offset = 0
+          local function compare_next()
+            local to_read = math.min(READ_CHUNK_SIZE, total - offset)
+            if to_read <= 0 then
+              finish(true)
+              return
+            end
+            vim.uv.fs_read(fd_a, to_read, offset, function(ra_err, chunk_a)
+              if ra_err or not chunk_a or #chunk_a == 0 then
+                finish(false)
+                return
+              end
+              vim.uv.fs_read(fd_b, #chunk_a, offset, function(rb_err, chunk_b)
+                if rb_err or chunk_b ~= chunk_a then
+                  finish(false)
+                  return
+                end
+                offset = offset + #chunk_a
+                compare_next()
+              end)
+            end)
+          end
+
+          compare_next()
+        end)
+      end)
+    end)
+  end)
+end
+
 ---Asynchronously validate build_pdf and atomically swap live_pdf, paired synctex.gz, and optional root_pdf.
 ---@param build_pdf string
 ---@param live_pdf string
@@ -554,23 +689,44 @@ local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb, is_ca
         cb(true, nil)
         return
       end
-      atomic_copy_rename_async(live_pdf, root_pdf, cb)
+      files_equal_async(live_pdf, root_pdf, function(same_root)
+        if is_cancelled and is_cancelled() then
+          cb(false, "cancelled")
+          return
+        end
+        if same_root then
+          cb(true, nil)
+          return
+        end
+        atomic_copy_rename_async(live_pdf, root_pdf, cb)
+      end)
     end
 
     local function swap_pdf_then_root()
       if abort_if_cancelled() then
         return
       end
-      vim.uv.fs_rename(tmp_pdf, live_pdf, function(ren_err)
-        if ren_err then
+      files_equal_async(tmp_pdf, live_pdf, function(same_live)
+        if abort_if_cancelled() then
+          return
+        end
+        if same_live then
           vim.uv.fs_unlink(tmp_pdf, function()
-            vim.schedule(function()
-              cb(false, "failed to rename " .. tmp_pdf .. " -> " .. live_pdf .. ": " .. tostring(ren_err))
-            end)
+            vim.schedule(finish_root_sync)
           end)
           return
         end
-        vim.schedule(finish_root_sync)
+        vim.uv.fs_rename(tmp_pdf, live_pdf, function(ren_err)
+          if ren_err then
+            vim.uv.fs_unlink(tmp_pdf, function()
+              vim.schedule(function()
+                cb(false, "failed to rename " .. tmp_pdf .. " -> " .. live_pdf .. ": " .. tostring(ren_err))
+              end)
+            end)
+            return
+          end
+          vim.schedule(finish_root_sync)
+        end)
       end)
     end
 
@@ -674,13 +830,17 @@ function M.stage_and_swap_pdf(build_pdf, live_pdf, root_pdf)
     end
   end
 
-  local ren_ok, ren_err = vim.uv.fs_rename(tmp_pdf, live_pdf)
-  if not ren_ok then
+  if files_equal_sync(tmp_pdf, live_pdf) then
     pcall(vim.uv.fs_unlink, tmp_pdf)
-    return false, "nuxifier.compiler.stage_and_swap_pdf: failed to rename live PDF: " .. tostring(ren_err)
+  else
+    local ren_ok, ren_err = vim.uv.fs_rename(tmp_pdf, live_pdf)
+    if not ren_ok then
+      pcall(vim.uv.fs_unlink, tmp_pdf)
+      return false, "nuxifier.compiler.stage_and_swap_pdf: failed to rename live PDF: " .. tostring(ren_err)
+    end
   end
 
-  if type(root_pdf) == "string" and root_pdf ~= "" then
+  if type(root_pdf) == "string" and root_pdf ~= "" and not files_equal_sync(live_pdf, root_pdf) then
     local ok_root_dir, root_dir_err = mkdir_p(vim.fs.dirname(root_pdf))
     if not ok_root_dir then
       return false, "nuxifier.compiler.stage_and_swap_pdf: " .. tostring(root_dir_err)
@@ -712,6 +872,7 @@ local function normalize_request(req)
     mode = mode,
     rebuild_preamble = src.rebuild_preamble == true,
     sync_to_root = src.sync_to_root == true,
+    fast_initial = src.fast_initial == true,
     bufnr = src.bufnr,
     cursor_line = src.cursor_line,
     trigger = trigger,
@@ -740,6 +901,7 @@ local function coalesce_requests(existing, incoming)
     mode = mode,
     rebuild_preamble = (existing.rebuild_preamble == true) or (norm_in.rebuild_preamble == true),
     sync_to_root = (existing.sync_to_root == true) or (norm_in.sync_to_root == true),
+    fast_initial = (existing.fast_initial == true) and (norm_in.fast_initial == true),
     bufnr = (norm_in.bufnr ~= nil) and norm_in.bufnr or existing.bufnr,
     cursor_line = cursor_line,
     trigger = trigger,
@@ -1918,7 +2080,7 @@ local function start_run(entry, req, callbacks)
         return
       end
 
-      if run.req.mode == "full" then
+      if run.req.mode == "full" and not run.req.fast_initial then
         entry.has_completed_full_build = true
       end
 
@@ -2046,6 +2208,7 @@ local function start_run(entry, req, callbacks)
 
     -- Multi-pass bibliography and rerun pipeline applies on full builds (or first edit build).
     local allow_multipass = (run.req.mode == "full")
+      and not run.req.fast_initial
       and (run.req.trigger ~= "edit" or not entry.has_completed_full_build)
     if not allow_multipass then
       promote_pdf()
@@ -2284,6 +2447,13 @@ local function start_run(entry, req, callbacks)
           end
 
           local has_cached = (not st_err) and st ~= nil and st.type == "file" and st.size > 0
+          if run.req.fast_initial and not has_cached and not run.req.rebuild_preamble then
+            entry.preamble_cached = false
+            entry.preamble_poisoned = false
+            entry.preamble_hash = plan.hash
+            launch_engine(false, nil, false)
+            return
+          end
           if not has_cached then
             entry.state = "dumping_preamble"
             entry.preamble_cached = false

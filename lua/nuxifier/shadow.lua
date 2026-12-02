@@ -407,6 +407,12 @@ function M.build_env(ws)
     TEXINPUTS = with_existing("TEXINPUTS"),
     BIBINPUTS = with_existing("BIBINPUTS"),
     BSTINPUTS = with_existing("BSTINPUTS"),
+    SOURCE_DATE_EPOCH = (type(vim.env.SOURCE_DATE_EPOCH) == "string" and vim.env.SOURCE_DATE_EPOCH ~= "")
+        and vim.env.SOURCE_DATE_EPOCH
+      or "0",
+    FORCE_SOURCE_DATE = (type(vim.env.FORCE_SOURCE_DATE) == "string" and vim.env.FORCE_SOURCE_DATE ~= "")
+        and vim.env.FORCE_SOURCE_DATE
+      or "1",
   }
 end
 

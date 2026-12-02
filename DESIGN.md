@@ -75,6 +75,7 @@ Neovim Events (TextChanged, optional TextChangedI via compile_in_insert, BufWrit
 | `lua/nuxifier/viewer/init.lua` | Pluggable PDF viewer registry (`zathura` now, `sioyek` and `mupdf` later). |
 | `lua/nuxifier/viewer/zathura.lua` | Zathura backend using `gdbus`/`dbus-send` and `--synctex-forward` / `-x`. |
 | `lua/nuxifier/shortcuts.lua` | Optional Texifier-style buffer-local keymaps with VimTeX conflict checks. |
+| `lua/nuxifier/template.lua` | Populate empty `main.tex` buffers in empty folders from a configured starter `.tex` template. |
 | `lua/nuxifier/health.lua` | `:checkhealth nuxifier` diagnostics for Neovim, TeX Live, Zathura, D-Bus, and `/dev/shm`. |
 
 ## 3. Preamble Precompilation Strategy (`pdflatex`)
@@ -238,7 +239,8 @@ The PDF viewer always watches `live/<jobname>.pdf`, never `build/<jobname>.pdf`.
    - If validation fails, `live/<jobname>.pdf` is untouched, so syntax errors mid-edit never blank or corrupt the preview.
 3. Same-filesystem atomic swap (`live/` and `build/` both sit inside `/dev/shm` or the same cache dir):
    - Copy `build/<out>.pdf` to `live/.<jobname>.pdf.tmp.<seq>` (avoid hardlinking because `pdflatex` opens `build/<out>.pdf` with truncation on the same inode on later runs, which would corrupt `live/<jobname>.pdf` in place).
-   - Call `vim.uv.fs_rename(tmp_pdf, live_pdf)` (atomic POSIX `rename(2)`).
+   - Compare staged PDF bytes against any existing `live/<jobname>.pdf` (with `SOURCE_DATE_EPOCH=0` and `FORCE_SOURCE_DATE=1` set in `shadow.build_env`). When bytes are identical, unlink `tmp_pdf` without replacing `live/<jobname>.pdf` so file-watching viewers do not reload redundantly, while still swapping `live/<jobname>.synctex.gz`.
+   - Otherwise call `vim.uv.fs_rename(tmp_pdf, live_pdf)` (atomic POSIX `rename(2)`).
    - Repeat for `live/<jobname>.synctex.gz` so PDF and SyncTeX stay paired.
 4. Optional sync to project root (`compiler.sync_pdf_to_root = true` on full build / save):
    - Copy `live/<jobname>.pdf` to `<root_dir>/.<jobname>.pdf.nuxifier.tmp.<seq>` and atomically `vim.uv.fs_rename` over `<root_dir>/<jobname>.pdf` (cross-filesystem safe between `tmpfs` and ext4).

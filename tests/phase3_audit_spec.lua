@@ -1000,4 +1000,172 @@ describe("Phase 3 audit regressions: viewer race, shortcuts, inverse search, Vim
       end
     end)
   end)
+
+  it("skips renaming live_pdf on byte-identical rebuilds while still updating synctex.gz", function()
+    with_clean_env(function(ctx)
+      local tmp = vim.fn.tempname()
+      table.insert(ctx.tmp_dirs, tmp)
+      local proj_dir = vim.fs.normalize(vim.fs.joinpath(tmp, "noop_swap"))
+      local main_tex = vim.fs.joinpath(proj_dir, "main.tex")
+      write_lines(main_tex, {
+        "\\documentclass{article}",
+        "\\begin{document}",
+        "Deterministic body paragraph.",
+        "\\end{document}",
+      })
+
+      nuxifier.setup({
+        preamble = { enabled = false },
+        compiler = { bib_tool = "none", sync_pdf_to_root = false },
+        viewer = { name = "none" },
+      })
+
+      vim.cmd.edit(vim.fn.fnameescape(main_tex))
+      local buf = vim.api.nvim_get_current_buf()
+      table.insert(ctx.bufs, buf)
+
+      local proj = lua_assert(root.detect(buf, config.get()))
+      local ws = lua_assert(shadow.ensure(proj, config.get()))
+      table.insert(ctx.workspaces, ws)
+
+      -- First build creates live/main.pdf and stabilizes build/main.aux.
+      local r1 = nil
+      compiler.run_now(proj, { mode = "full", trigger = "edit", bufnr = buf }, function(res)
+        r1 = res
+      end)
+      wait_until(15000, function()
+        return r1 ~= nil
+      end, "initial deterministic build")
+      assert.eq(r1.ok, true)
+
+      -- Second build after .aux exists ensures baseline PDF is stabilized.
+      local r2 = nil
+      compiler.run_now(proj, { mode = "full", trigger = "edit", bufnr = buf }, function(res)
+        r2 = res
+      end)
+      wait_until(15000, function()
+        return r2 ~= nil
+      end, "second deterministic build")
+      assert.eq(r2.ok, true)
+
+      local pdf_before = lua_assert(vim.uv.fs_stat(r2.live_pdf))
+      local sync_before = lua_assert(vim.uv.fs_stat(r2.live_synctex))
+
+      -- Add pure TeX comments above the body paragraph so line numbers shift while PDF bytes stay identical.
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+        "\\documentclass{article}",
+        "\\begin{document}",
+        "% pure comment line 1",
+        "% pure comment line 2",
+        "Deterministic body paragraph.",
+        "\\end{document}",
+      })
+
+      local r3 = nil
+      compiler.run_now(proj, { mode = "full", trigger = "edit", bufnr = buf }, function(res)
+        r3 = res
+      end)
+      wait_until(15000, function()
+        return r3 ~= nil
+      end, "comment-only deterministic rebuild")
+      assert.eq(r3.ok, true)
+      assert.eq(r3.pdf_updated, true)
+
+      local pdf_after = lua_assert(vim.uv.fs_stat(r3.live_pdf))
+      local sync_after = lua_assert(vim.uv.fs_stat(r3.live_synctex))
+      assert.eq(pdf_after.ino, pdf_before.ino, "byte-identical PDF must not be replaced via fs_rename")
+      assert.truthy(sync_after.ino ~= sync_before.ino, "synctex.gz must still be swapped when source lines shift")
+    end)
+  end)
+
+  it("populates empty main.tex in an empty folder from template, isolates root scan, and compiles immediately", function()
+    with_clean_env(function(ctx)
+      local tmp = vim.fn.tempname()
+      table.insert(ctx.tmp_dirs, tmp)
+
+      -- Place template in parent_latex/ and open child parent_latex/hw1/main.tex to verify upward root scan isolation.
+      local parent_latex = vim.fs.normalize(vim.fs.joinpath(tmp, "parent_latex"))
+      local tpl_path = vim.fs.joinpath(parent_latex, "script_template.tex")
+      write_lines(tpl_path, {
+        "\\documentclass{article}",
+        "\\begin{document}",
+        "\\begin{center}Title\\end{center}",
+        "\\section{Some section}",
+        "",
+        "\\end{document}",
+      })
+
+      local empty_proj = vim.fs.joinpath(parent_latex, "hw1")
+      vim.fn.mkdir(empty_proj, "p")
+      -- Simulate Neovim's own swapfile for main.tex already sitting in the directory.
+      write_bytes(vim.fs.joinpath(empty_proj, ".main.tex.swp"), "swap")
+
+      local main_tex = vim.fs.joinpath(empty_proj, "main.tex")
+
+      nuxifier.setup({
+        auto_start = true,
+        preamble = { enabled = false },
+        compiler = { bib_tool = "none", sync_pdf_to_root = false },
+        viewer = { name = "none" },
+        template = {
+          enabled = true,
+          path = tpl_path,
+          filename = "main.tex",
+          require_empty_dir = true,
+        },
+      })
+
+      vim.cmd.edit(vim.fn.fnameescape(main_tex))
+      local buf = vim.api.nvim_get_current_buf()
+      table.insert(ctx.bufs, buf)
+      vim.bo[buf].filetype = "tex"
+
+      -- 1. Buffer populated in memory, modified = true, disk still untouched before :w.
+      local buf_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      assert.eq(#buf_lines, 6, "empty main.tex should be populated with template lines")
+      assert.eq(buf_lines[1], "\\documentclass{article}")
+      assert.eq(buf_lines[4], "\\section{Some section}")
+      assert.eq(vim.bo[buf].modified, true, "populated template buffer should be marked modified")
+      assert.eq(vim.uv.fs_stat(main_tex), nil, "template population must not write main.tex to disk before :w")
+      assert.eq(vim.api.nvim_win_get_cursor(0)[1], 5, "cursor should land on body line after \\section")
+
+      -- 2. Project root must be hw1/main.tex, not parent_latex/script_template.tex.
+      local proj = lua_assert(root.detect(buf, config.get()))
+      assert.eq(proj.main_tex, main_tex)
+      assert.eq(proj.root_dir, empty_proj)
+      local ws = lua_assert(shadow.ensure(proj, config.get()))
+      table.insert(ctx.workspaces, ws)
+
+      -- 3. Initial live build runs immediately without waiting for TextChanged.
+      wait_until(15000, function()
+        local snap = compiler.get_state(proj.project_hash)
+        return snap ~= nil and snap.run_count >= 1 and not snap.has_active_run and not snap.has_timer
+      end, "automatic initial build for template-populated main.tex")
+      local snap = compiler.get_state(proj.project_hash)
+      assert.eq(snap.last_result.ok, true, "initial template build must produce valid PDF")
+      assert.truthy(vim.uv.fs_stat(snap.last_result.live_pdf) ~= nil)
+
+      -- 4. Folder containing another file must NOT apply template.
+      local non_empty_dir = vim.fs.joinpath(parent_latex, "hw2")
+      write_bytes(vim.fs.joinpath(non_empty_dir, "notes.txt"), "sibling")
+      local main_with_sibling = vim.fs.joinpath(non_empty_dir, "main.tex")
+      vim.cmd.edit(vim.fn.fnameescape(main_with_sibling))
+      local buf2 = vim.api.nvim_get_current_buf()
+      table.insert(ctx.bufs, buf2)
+      vim.bo[buf2].filetype = "tex"
+      local buf2_lines = vim.api.nvim_buf_get_lines(buf2, 0, -1, false)
+      assert.eq(#buf2_lines, 1)
+      assert.eq(buf2_lines[1], "", "template must not apply when folder contains other files")
+
+      -- 5. Non-empty main.tex in an otherwise empty folder must NOT be overwritten.
+      local existing_dir = vim.fs.joinpath(parent_latex, "hw3")
+      local existing_main = vim.fs.joinpath(existing_dir, "main.tex")
+      write_lines(existing_main, { "\\documentclass{report}", "\\begin{document}", "Custom", "\\end{document}" })
+      vim.cmd.edit(vim.fn.fnameescape(existing_main))
+      local buf3 = vim.api.nvim_get_current_buf()
+      table.insert(ctx.bufs, buf3)
+      vim.bo[buf3].filetype = "tex"
+      assert.eq(vim.api.nvim_buf_get_lines(buf3, 0, 1, false)[1], "\\documentclass{report}")
+    end)
+  end)
 end)

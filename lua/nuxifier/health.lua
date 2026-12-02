@@ -231,6 +231,21 @@ local function check_plugin_state(cfg)
   else
     vim.health.info("VimTeX not loaded (standalone mode)")
   end
+
+  if cfg.template and cfg.template.enabled then
+    local raw_tpl = type(cfg.template.path) == "string" and vim.trim(cfg.template.path) or ""
+    if raw_tpl == "" then
+      vim.health.warn("template.enabled is true, yet template.path is unset")
+    else
+      local tpl_path = vim.fs.normalize(vim.fn.expand(raw_tpl))
+      local st = vim.uv.fs_stat(tpl_path)
+      if st and st.type == "file" and vim.uv.fs_access(tpl_path, "R") then
+        vim.health.ok(string.format("Template file readable at %s (filename=%s)", tpl_path, cfg.template.filename))
+      else
+        vim.health.warn("Configured template file not found or unreadable: " .. tpl_path)
+      end
+    end
+  end
 end
 
 ---Entrypoint invoked by `:checkhealth nuxifier`.

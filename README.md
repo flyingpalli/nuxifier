@@ -148,6 +148,13 @@ require("nuxifier").setup({
     respect_vimtex = true,
     override_vimtex_keymaps = false,
   },
+
+  template = {
+    enabled = false,              -- Populate an empty main.tex in an empty folder from a starter template
+    path = nil,                   -- Path to starter .tex file (e.g. "~/latex/script_template.tex")
+    filename = "main.tex",        -- Target basename eligible for starter template population
+    require_empty_dir = true,     -- Require the parent directory to contain no other files
+  },
 })
 ```
 
@@ -190,7 +197,7 @@ By default (`preamble.mode = "auto"`), `nuxifier.nvim` automatically splits the 
   ```
   In Zathura, `Ctrl + LeftClick` jumps back to the exact real project file and line in Neovim (automatically translating `/dev/shm` shadow paths and partial-build line offsets).
 - **Forward search**: Run `:NuxifierForwardSync` (or `<localleader>nv` when shortcuts are enabled), or set `synctex.auto_forward_on_build = true`.
-- **Optional `~/.config/zathura/zathurarc`**: Ensure Zathura uses the `poppler` or `mupdf` backend with SyncTeX support (for example `zathura-pdf-poppler` on Debian / MX Linux). No manual `synctex-editor-command` entry in `zathurarc` is needed when Zathura is opened by `nuxifier.nvim`.
+- **Optional `~/.config/zathura/zathurarc`**: Ensure Zathura uses the `poppler` or `mupdf` backend with SyncTeX support (for example `zathura-pdf-poppler` on Debian / MX Linux). No manual `synctex-editor-command` entry in `zathurarc` is needed when Zathura is opened by `nuxifier.nvim`. If you use a dark Zathura UI theme with white PDF pages (`recolor false`), adding `set default-bg "#FFFFFF"`, `set render-loading false`, and `set render-loading-bg "#FFFFFF"` after your theme `include` avoids dark flashes during live reloads.
 
 ## Statusline API
 
