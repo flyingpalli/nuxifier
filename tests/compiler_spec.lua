@@ -688,7 +688,12 @@ describe("Slice 2: compiler queue, bibliography pipeline, cancellation, and atom
         "final PDF must not contain stale STEP_1 token"
       )
 
-      -- Preemption test: an edit arriving during an active draft build cancels the stale draft and runs once more.
+      -- Preemption test (with cancel_on_edit = true): an edit arriving during an active draft build cancels the stale draft and runs once more.
+      nuxifier.setup({
+        debounce_ms = 80,
+        shadow = { prefer_shm = true },
+        compiler = { max_reruns = 3, cancel_on_edit = true },
+      })
       local runs_before_preempt = qstate.run_count
       edit_with_token(10)
       local stale_res = nil

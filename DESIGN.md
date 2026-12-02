@@ -175,13 +175,13 @@ Putting `<src_dir>//` before `<root_dir>//` lets unsaved Neovim buffers shadow t
 Each `project_hash` owns one state record in `compiler.lua`:
 
 ```text
-  idle --(edit trigger)--> debouncing --(timer fires)--> compiling
-   ^                          |                            |
-   |                          +-- (new edit resets timer)  +-- (new edit sets pending_req,
-   |                                                       |    cancels stale draft job if
-   +----------------------(build done, no pending)---------+    trigger == "edit")
-                                                           |
-                                              (pending_req != nil -> start next build)
+  idle --(edit trigger)--> debouncing --(timer or max_debounce_ms)--> compiling
+   ^                          |                                          |
+   |                          +-- (new edit resets up to max_debounce)   +-- (new edit sets pending_req;
+   |                                                                     |    lets draft finish unless
+   +----------------------(build done, no pending)-----------------------+    cancel_on_edit == true)
+                                                                         |
+                                                            (pending_req != nil -> start next build)
 ```
 
 - At most one active build pipeline runs per project at any moment.

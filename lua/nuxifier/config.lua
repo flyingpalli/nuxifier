@@ -12,6 +12,7 @@
 ---@field shell_escape boolean
 ---@field timeout_ms integer
 ---@field cancel_grace_ms integer
+---@field cancel_on_edit boolean
 ---@field max_reruns integer
 ---@field bib_tool NuxifierBibTool
 ---@field sync_pdf_to_root boolean
@@ -73,6 +74,7 @@
 ---@field auto_start boolean
 ---@field compile_in_insert boolean
 ---@field debounce_ms integer
+---@field max_debounce_ms integer
 ---@field log_level NuxifierLogLevel
 ---@field compiler NuxifierCompilerConfig
 ---@field preamble NuxifierPreambleConfig
@@ -90,7 +92,8 @@ local M = {}
 M.defaults = {
   auto_start = false,
   compile_in_insert = false,
-  debounce_ms = 350,
+  debounce_ms = 100,
+  max_debounce_ms = 250,
   log_level = "warn",
   compiler = {
     engine = "auto",
@@ -103,6 +106,7 @@ M.defaults = {
     shell_escape = false,
     timeout_ms = 30000,
     cancel_grace_ms = 150,
+    cancel_on_edit = false,
     max_reruns = 3,
     bib_tool = "auto",
     sync_pdf_to_root = true,
@@ -261,6 +265,7 @@ function M.validate(cfg)
   check(check_type(cfg.auto_start, "boolean", "auto_start"))
   check(check_type(cfg.compile_in_insert, "boolean", "compile_in_insert"))
   check(check_integer_min(cfg.debounce_ms, 0, "debounce_ms"))
+  check(check_integer_min(cfg.max_debounce_ms, 0, "max_debounce_ms"))
   check(check_enum(cfg.log_level, { "debug", "info", "warn", "error" }, "log_level"))
 
   check(check_type(cfg.compiler, "table", "compiler"))
@@ -283,6 +288,7 @@ function M.validate(cfg)
   check(check_type(cfg.compiler.shell_escape, "boolean", "compiler.shell_escape"))
   check(check_integer_min(cfg.compiler.timeout_ms, 1000, "compiler.timeout_ms"))
   check(check_integer_min(cfg.compiler.cancel_grace_ms, 0, "compiler.cancel_grace_ms"))
+  check(check_type(cfg.compiler.cancel_on_edit, "boolean", "compiler.cancel_on_edit"))
   check(check_integer_min(cfg.compiler.max_reruns, 0, "compiler.max_reruns"))
   check(check_enum(cfg.compiler.bib_tool, { "auto", "biber", "bibtex", "none" }, "compiler.bib_tool"))
   check(check_type(cfg.compiler.sync_pdf_to_root, "boolean", "compiler.sync_pdf_to_root"))

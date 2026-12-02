@@ -1084,6 +1084,7 @@ local function ensure_entry(project)
       project = vim.deepcopy(project),
       state = "idle",
       timer = nil,
+      debounce_started_at = nil,
       active_run = nil,
       pending_req = nil,
       pending_callbacks = {},
@@ -2351,6 +2352,7 @@ start_pending_run = function(entry)
   local callbacks = entry.pending_callbacks
   entry.pending_req = nil
   entry.pending_callbacks = {}
+  entry.debounce_started_at = nil
   start_run(entry, req, callbacks)
 end
 
@@ -2396,6 +2398,11 @@ function M.schedule(project, req, on_done)
   local entry = ensure_entry(project)
   local cfg = config.get()
 
+  local now_ms = vim.uv.hrtime() / 1e6
+  if not entry.debounce_started_at then
+    entry.debounce_started_at = now_ms
+  end
+
   entry.pending_req = coalesce_requests(entry.pending_req, req)
   if type(on_done) == "function" then
     table.insert(entry.pending_callbacks, on_done)
@@ -2410,14 +2417,24 @@ function M.schedule(project, req, on_done)
   entry.timer = timer
 
   if entry.active_run then
-    cancel_stale_draft_if_active(entry)
+    if (cfg.compiler and cfg.compiler.cancel_on_edit == true) or entry.pending_req.trigger ~= "edit" then
+      cancel_stale_draft_if_active(entry)
+    end
   else
     entry.state = "debouncing"
     entry.last_mode = entry.pending_req.mode
     notify_state_change(entry)
   end
 
-  local delay_ms = math.max(0, cfg.debounce_ms or 0)
+  local base_delay = math.max(0, cfg.debounce_ms or 0)
+  local delay_ms = base_delay
+  local max_debounce = cfg.max_debounce_ms or 0
+  if max_debounce > 0 then
+    local cap_ms = math.max(base_delay, max_debounce)
+    local elapsed = math.max(0, now_ms - entry.debounce_started_at)
+    delay_ms = math.min(base_delay, math.max(0, math.floor(cap_ms - elapsed)))
+  end
+
   timer:start(delay_ms, 0, function()
     close_handle(timer)
     vim.schedule(function()
@@ -2432,18 +2449,20 @@ function M.schedule(project, req, on_done)
   end)
 end
 
----Start a build immediately without debounce (cancelling stale draft runs if active).
+---Start a build immediately without debounce (cancelling stale draft runs when configured or non-edit).
 ---@param project NuxifierProject
 ---@param req NuxifierBuildRequest
 ---@param on_done fun(result: NuxifierBuildResult) | nil
 function M.run_now(project, req, on_done)
   register_vim_leave_cleanup()
   local entry = ensure_entry(project)
+  local cfg = config.get()
 
   if entry.timer then
     close_handle(entry.timer)
     entry.timer = nil
   end
+  entry.debounce_started_at = nil
 
   entry.pending_req = coalesce_requests(entry.pending_req, req)
   if type(on_done) == "function" then
@@ -2451,7 +2470,9 @@ function M.run_now(project, req, on_done)
   end
 
   if entry.active_run then
-    cancel_stale_draft_if_active(entry)
+    if (cfg.compiler and cfg.compiler.cancel_on_edit == true) or entry.pending_req.trigger ~= "edit" then
+      cancel_stale_draft_if_active(entry)
+    end
     return
   end
 
@@ -2474,6 +2495,7 @@ function M.cancel(project_hash)
     entry.timer = nil
     did_cancel = true
   end
+  entry.debounce_started_at = nil
 
   local pending_req = entry.pending_req
   local pending_cbs = entry.pending_callbacks

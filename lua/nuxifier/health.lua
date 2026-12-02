@@ -207,12 +207,15 @@ local function check_plugin_state(cfg)
 
   vim.health.info(
     string.format(
-      "Engine=%s, Preamble=%s (%s), Partial=%s, CompileInInsert=%s, Shortcuts=%s",
+      "Engine=%s, Preamble=%s (%s), Partial=%s, CompileInInsert=%s, Debounce=%dms (max=%dms), CancelOnEdit=%s, Shortcuts=%s",
       cfg.compiler.engine,
       tostring(cfg.preamble.enabled),
       cfg.preamble.mode,
       tostring(cfg.partial.enabled),
       tostring(cfg.compile_in_insert),
+      cfg.debounce_ms,
+      cfg.max_debounce_ms,
+      tostring(cfg.compiler.cancel_on_edit),
       tostring(cfg.shortcuts.enabled)
     )
   )

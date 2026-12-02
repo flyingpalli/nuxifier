@@ -277,6 +277,93 @@ describe("Phase 3 audit regressions: kpathsea env, compiler flags, and cancellat
       assert.eq(read_bytes(live_pdf), sentinel, "cancelled build during fs_copyfile must leave live_pdf untouched")
     end)
   end)
+
+  it("streams updates without cancelling active drafts when cancel_on_edit = false and caps wait with max_debounce_ms", function()
+    with_clean_env(function(ctx)
+      local tmp = vim.fn.tempname()
+      table.insert(ctx.tmp_dirs, tmp)
+      local proj_dir = vim.fs.joinpath(tmp, "throttle_proj")
+      local main_tex = vim.fs.joinpath(proj_dir, "main.tex")
+      write_lines(main_tex, {
+        "\\documentclass{article}",
+        "\\begin{document}",
+        "Step 0.",
+        "\\end{document}",
+      })
+
+      local cfg = nuxifier.setup({
+        debounce_ms = 100,
+        max_debounce_ms = 180,
+        preamble = { enabled = false },
+        compiler = {
+          cancel_on_edit = false,
+          sync_pdf_to_root = false,
+        },
+        viewer = { name = "none" },
+      })
+
+      vim.cmd.edit(vim.fn.fnameescape(main_tex))
+      local buf = vim.api.nvim_get_current_buf()
+      table.insert(ctx.bufs, buf)
+      local proj = lua_assert(root.detect(buf, cfg))
+      local ws = lua_assert(shadow.ensure(proj, cfg))
+      table.insert(ctx.workspaces, ws)
+
+      -- 1. Continuous typing faster than debounce_ms (every 50 ms < 100 ms) still fires due to max_debounce_ms = 180.
+      local t0 = vim.uv.hrtime()
+      local started_during_typing = false
+      for step = 1, 5 do
+        vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "Continuous typing step " .. tostring(step) .. "." })
+        vim.bo[buf].modified = true
+        compiler.schedule(proj, { mode = "full", trigger = "edit", bufnr = buf })
+        vim.wait(50, function()
+          local s = compiler.get_state(proj.project_hash)
+          if s and (s.has_active_run or s.run_count >= 1) then
+            started_during_typing = true
+            return true
+          end
+          return false
+        end, 10)
+      end
+      assert.truthy(started_during_typing, "max_debounce_ms must start a build during continuous rapid typing")
+
+      wait_until(15000, function()
+        local s = compiler.get_state(proj.project_hash)
+        return s ~= nil and not s.has_active_run and not s.has_timer and s.pending_req == nil
+      end, "throttled burst completion")
+      local _ = t0
+
+      -- 2. When cancel_on_edit = false, an active draft build finishes (cancelled = false) while a new edit queues cleanly.
+      vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "Active uncancelled draft." })
+      vim.bo[buf].modified = true
+      local first_res = nil
+      compiler.run_now(proj, { mode = "full", trigger = "edit", bufnr = buf }, function(r)
+        first_res = r
+      end)
+
+      wait_until(5000, function()
+        local s = compiler.get_state(proj.project_hash)
+        return s ~= nil and s.active_pid ~= nil
+      end, "first draft pid spawn")
+
+      vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "Queued follow-up draft." })
+      vim.bo[buf].modified = true
+      local second_res = nil
+      compiler.schedule(proj, { mode = "full", trigger = "edit", bufnr = buf }, function(r)
+        second_res = r
+      end)
+
+      wait_until(15000, function()
+        return first_res ~= nil and second_res ~= nil
+      end, "both uncancelled first draft and queued follow-up draft should complete")
+
+      assert.eq(first_res.cancelled, false, "active draft must NOT be cancelled when cancel_on_edit = false")
+      assert.eq(first_res.ok, true)
+      assert.eq(first_res.pdf_updated, true, "first draft must publish intermediate PDF update while typing")
+      assert.eq(second_res.ok, true)
+      assert.eq(second_res.pdf_updated, true)
+    end)
+  end)
 end)
 
 describe("Phase 3 audit regressions: preamble subfile quarantine and spaced mylatexformat", function()

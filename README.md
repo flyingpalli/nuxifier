@@ -51,7 +51,8 @@ Calling `require("nuxifier").setup(opts)` merges `opts` into the defaults below 
 require("nuxifier").setup({
   auto_start = false,        -- Automatically start live compilation on FileType tex/plaintex/latex
   compile_in_insert = false, -- Trigger debounced builds on TextChangedI while typing in Insert mode
-  debounce_ms = 350,         -- Debounce delay (ms) before starting an edit-triggered build
+  debounce_ms = 100,         -- Debounce delay (ms) before starting an edit-triggered build
+  max_debounce_ms = 250,     -- Maximum total debounce wait (ms) during continuous typing (0 disables cap)
   log_level = "warn",        -- "debug" | "info" | "warn" | "error"
 
   compiler = {
@@ -65,6 +66,7 @@ require("nuxifier").setup({
     shell_escape = false,    -- Pass -shell-escape to TeX engine and pdftex -ini
     timeout_ms = 30000,      -- Per-step subprocess timeout (ms)
     cancel_grace_ms = 150,   -- Grace period (ms) between SIGTERM and SIGKILL on process groups
+    cancel_on_edit = false,  -- Preempt active draft builds on new edits (false lets drafts finish live)
     max_reruns = 3,          -- Maximum cross-reference / bibliography reruns on full builds
     bib_tool = "auto",       -- "auto" | "biber" | "bibtex" | "none"
     sync_pdf_to_root = true, -- Atomically copy validated PDF back to <root_dir>/<jobname>.pdf on full builds
