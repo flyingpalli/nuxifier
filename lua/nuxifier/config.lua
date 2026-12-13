@@ -5,6 +5,11 @@
 ---@alias NuxifierViewerName "zathura" | "none"
 ---@alias NuxifierDbusTool "auto" | "gdbus" | "dbus-send"
 ---@alias NuxifierLogLevel "debug" | "info" | "warn" | "error"
+---@alias NuxifierMathProtocol "auto" | "x11" | "kitty" | "kitty_unicode" | "iterm2" | "sixel" | "none"
+---@alias NuxifierMathBackend "auto" | "dvi_ipc" | "pdf_oneshot"
+---@alias NuxifierMathPosition "above" | "below"
+---@alias NuxifierMathBorder "none" | "single" | "rounded" | "solid" | "double"
+---@alias NuxifierMathPlaceholder "box" | "empty"
 
 ---@class NuxifierCompilerConfig
 ---@field engine NuxifierEngine
@@ -76,6 +81,24 @@
 ---@field filename string
 ---@field require_empty_dir boolean
 
+---@class NuxifierMathPreviewConfig
+---@field enabled boolean
+---@field show_in_insert boolean
+---@field show_in_normal boolean
+---@field debounce_ms integer
+---@field protocol NuxifierMathProtocol
+---@field backend NuxifierMathBackend
+---@field dpi integer
+---@field max_width_cols integer
+---@field max_height_rows integer
+---@field position NuxifierMathPosition
+---@field border NuxifierMathBorder
+---@field placeholder NuxifierMathPlaceholder
+---@field keep_last_on_error boolean
+---@field defer_full_build_on_unclosed boolean
+---@field disable_cmp_in_math boolean
+---@field x11_padding "auto" | integer[]
+
 ---@class NuxifierConfig
 ---@field auto_start boolean
 ---@field compile_in_insert boolean
@@ -92,6 +115,7 @@
 ---@field shortcuts NuxifierShortcutsConfig
 ---@field coexistence NuxifierCoexistenceConfig
 ---@field template NuxifierTemplateConfig
+---@field math_preview NuxifierMathPreviewConfig
 
 local M = {}
 
@@ -181,6 +205,7 @@ M.defaults = {
       full_build = "b",
       rebuild_preamble = "p",
       toggle_partial = "s",
+      toggle_math_preview = "m",
       forward_sync = "v",
       outline = "o",
       log = "l",
@@ -195,6 +220,24 @@ M.defaults = {
     path = nil,
     filename = "main.tex",
     require_empty_dir = true,
+  },
+  math_preview = {
+    enabled = true,
+    show_in_insert = true,
+    show_in_normal = false,
+    debounce_ms = 50,
+    protocol = "auto",
+    backend = "auto",
+    dpi = 220,
+    max_width_cols = 72,
+    max_height_rows = 14,
+    position = "above",
+    border = "rounded",
+    placeholder = "box",
+    keep_last_on_error = true,
+    defer_full_build_on_unclosed = true,
+    disable_cmp_in_math = true,
+    x11_padding = "auto",
   },
 }
 
@@ -291,6 +334,7 @@ function M.validate(cfg)
   check(check_type(cfg.shortcuts, "table", "shortcuts"))
   check(check_type(cfg.coexistence, "table", "coexistence"))
   check(check_type(cfg.template, "table", "template"))
+  check(check_type(cfg.math_preview, "table", "math_preview"))
 
   if first_err then
     return false, first_err
@@ -374,6 +418,50 @@ function M.validate(cfg)
     check("template.filename: must be non-empty")
   end
   check(check_type(cfg.template.require_empty_dir, "boolean", "template.require_empty_dir"))
+
+  -- math_preview
+  check(check_type(cfg.math_preview.enabled, "boolean", "math_preview.enabled"))
+  check(check_type(cfg.math_preview.show_in_insert, "boolean", "math_preview.show_in_insert"))
+  check(check_type(cfg.math_preview.show_in_normal, "boolean", "math_preview.show_in_normal"))
+  check(check_integer_min(cfg.math_preview.debounce_ms, 0, "math_preview.debounce_ms"))
+  check(
+    check_enum(
+      cfg.math_preview.protocol,
+      { "auto", "x11", "kitty", "kitty_unicode", "iterm2", "sixel", "none" },
+      "math_preview.protocol"
+    )
+  )
+  check(check_enum(cfg.math_preview.backend, { "auto", "dvi_ipc", "pdf_oneshot" }, "math_preview.backend"))
+  check(check_integer_min(cfg.math_preview.dpi, 72, "math_preview.dpi"))
+  check(check_integer_min(cfg.math_preview.max_width_cols, 8, "math_preview.max_width_cols"))
+  check(check_integer_min(cfg.math_preview.max_height_rows, 1, "math_preview.max_height_rows"))
+  check(check_enum(cfg.math_preview.position, { "above", "below" }, "math_preview.position"))
+  check(
+    check_enum(
+      cfg.math_preview.border,
+      { "none", "single", "rounded", "solid", "double" },
+      "math_preview.border"
+    )
+  )
+  check(check_enum(cfg.math_preview.placeholder, { "box", "empty" }, "math_preview.placeholder"))
+  check(check_type(cfg.math_preview.keep_last_on_error, "boolean", "math_preview.keep_last_on_error"))
+  check(
+    check_type(
+      cfg.math_preview.defer_full_build_on_unclosed,
+      "boolean",
+      "math_preview.defer_full_build_on_unclosed"
+    )
+  )
+  check(check_type(cfg.math_preview.disable_cmp_in_math, "boolean", "math_preview.disable_cmp_in_math"))
+  local xpad = cfg.math_preview.x11_padding
+  if xpad ~= "auto" then
+    if type(xpad) ~= "table" or #xpad ~= 2 then
+      check("math_preview.x11_padding: expected 'auto' or { x, y } integer pair")
+    else
+      check(check_integer_min(xpad[1], 0, "math_preview.x11_padding[1]"))
+      check(check_integer_min(xpad[2], 0, "math_preview.x11_padding[2]"))
+    end
+  end
 
   if first_err then
     return false, first_err

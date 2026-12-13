@@ -83,6 +83,15 @@ local DEFAULT_DEFS = {
     insert_math_only = false,
     desc = "Nuxifier: Toggle partial compilation",
   },
+  toggle_math_preview = {
+    mode = "n",
+    suffix = "m",
+    lhs = nil,
+    use_prefix = true,
+    category = "command",
+    insert_math_only = false,
+    desc = "Nuxifier: Toggle live math formula preview",
+  },
   forward_sync = {
     mode = "n",
     suffix = "v",
@@ -228,6 +237,7 @@ local ORDERED_KEYS = {
   "full_build",
   "rebuild_preamble",
   "toggle_partial",
+  "toggle_math_preview",
   "forward_sync",
   "outline",
   "log",
@@ -466,6 +476,10 @@ local function resolve_rhs(key)
   elseif key == "toggle_partial" then
     return function()
       require("nuxifier").toggle_partial()
+    end
+  elseif key == "toggle_math_preview" then
+    return function()
+      require("nuxifier").math_preview_toggle()
     end
   elseif key == "forward_sync" then
     return function()

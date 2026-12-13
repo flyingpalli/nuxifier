@@ -77,6 +77,13 @@ Neovim Events (TextChanged, optional TextChangedI via compile_in_insert, BufWrit
 | `lua/nuxifier/shortcuts.lua` | Optional Texifier-style buffer-local keymaps with VimTeX conflict checks. |
 | `lua/nuxifier/template.lua` | Populate empty `main.tex` buffers in empty folders from a configured starter `.tex` template. |
 | `lua/nuxifier/health.lua` | `:checkhealth nuxifier` diagnostics for Neovim, TeX Live, Zathura, D-Bus, and `/dev/shm`. |
+| `lua/nuxifier/math/init.lua` | Automatic Insert-mode live formula preview lifecycle, 50 ms debouncer, and toggle API. |
+| `lua/nuxifier/math/scanner.lua` | Pure-Lua detector for closed and unclosed `$`, `$$`, `\(`, `\[`, and outer math environments. |
+| `lua/nuxifier/math/sanitize.lua` | Stack-based repair of unfinished braces, scripts, `\left` tokens, and macro slots with gray boxes. |
+| `lua/nuxifier/math/renderer.lua` | Persistent `latex -ipc` + `dvipng --follow` worker pair, `pdf_oneshot` fallback, and LRU cache. |
+| `lua/nuxifier/math/terminal.lua` | Protocol detector, `TIOCGWINSZ` sizing, Kitty/iTerm2/Sixel/`tmux` encoders, and X11 client. |
+| `lua/nuxifier/math/x11_worker.lua` | Isolated `nvim -l` LuaJIT FFI (`libX11` + `libcairo`) child-window overlay for Alacritty on X11. |
+| `lua/nuxifier/math/ui.lua` | Non-focusable floating window anchor, theme highlight color sync, and scroll tracking. |
 
 ## 3. Preamble Precompilation Strategy (`pdflatex`)
 

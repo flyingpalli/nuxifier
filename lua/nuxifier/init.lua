@@ -3,6 +3,7 @@
 
 local compiler = require("nuxifier.compiler")
 local config = require("nuxifier.config")
+local math_preview = require("nuxifier.math")
 local parser = require("nuxifier.parser")
 local preamble = require("nuxifier.preamble")
 local root = require("nuxifier.root")
@@ -28,6 +29,7 @@ local orig_vim_system = vim.system
 ---@field errors integer
 ---@field warnings integer
 ---@field partial_enabled boolean
+---@field math_preview_active boolean
 
 ---@class NuxifierLiveSession
 ---@field project NuxifierProject
@@ -147,6 +149,7 @@ local function default_status(cfg)
     errors = 0,
     warnings = 0,
     partial_enabled = cfg.partial.enabled,
+    math_preview_active = math_preview.is_enabled(cfg),
   }
 end
 
@@ -433,6 +436,7 @@ compiler.set_state_listener(function(project, snap)
     reset_generation = reset_generation + 1
     synctex.reset()
     template.reset()
+    math_preview.shutdown()
     return
   end
   apply_compiler_snapshot(project, snap)
@@ -577,6 +581,14 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       local cur_cfg = config.get()
+      if
+        ev.event == "TextChangedI"
+        and cur_cfg.math_preview
+        and cur_cfg.math_preview.defer_full_build_on_unclosed
+        and math_preview.has_unclosed_math_at_cursor(ev.buf)
+      then
+        return
+      end
       live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
       ---@type NuxifierBuildRequest
@@ -602,6 +614,14 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       local cur_cfg = config.get()
+      if
+        ev.event == "TextChangedI"
+        and cur_cfg.math_preview
+        and cur_cfg.math_preview.defer_full_build_on_unclosed
+        and math_preview.has_unclosed_math_at_cursor(ev.buf)
+      then
+        return
+      end
       live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
       local use_full = (cur_cfg.partial.full_build_on_save == true) or (not partial_on)
@@ -668,6 +688,7 @@ local function handle_vim_leave()
   end
 
   compiler.shutdown()
+  math_preview.shutdown()
 
   if not cur_cfg.shadow.cleanup_on_exit then
     return
@@ -725,13 +746,16 @@ local function ensure_bootstrap_autocmd()
     pattern = { "tex", "plaintex", "latex" },
     desc = "Nuxifier lazy auto-start and optional shortcuts bootstrap",
     callback = function(ev)
-      if not config.is_configured() then
-        return
-      end
       if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
         return
       end
       local cfg = config.get()
+      if cfg.math_preview and cfg.math_preview.enabled then
+        math_preview.maybe_auto_attach(ev.buf)
+      end
+      if not config.is_configured() then
+        return
+      end
       local buf_name = vim.api.nvim_buf_get_name(ev.buf)
       if buf_name ~= "" then
         local _, tpl_err = template.maybe_apply(ev.buf, cfg)
@@ -862,6 +886,7 @@ end
 function M.setup(opts)
   local cfg = config.setup(opts)
   ensure_bootstrap_autocmd()
+  math_preview.on_setup(cfg)
   if not cfg.shortcuts.enabled then
     shortcuts.reset()
   end
@@ -925,6 +950,7 @@ function M.status(bufnr)
 
   local st = project_status[hash] or default_status(cfg)
   st.active = active_projects[hash] ~= nil
+  st.math_preview_active = math_preview.is_enabled(cfg)
   return vim.deepcopy(st)
 end
 
@@ -1050,6 +1076,9 @@ function M.start(bufnr)
     end
   end
 
+  if cfg.math_preview and cfg.math_preview.enabled then
+    math_preview.maybe_auto_attach(target_buf)
+  end
   maybe_run_template_build()
 
   return true, nil
@@ -1189,6 +1218,10 @@ function M.rebuild_preamble(bufnr, on_done)
   }
 
   compiler.run_now(project, req, on_done)
+  math_preview.shutdown()
+  if cfg.math_preview and cfg.math_preview.enabled then
+    math_preview.maybe_auto_attach(target_buf)
+  end
   return true, nil
 end
 
@@ -1616,6 +1649,32 @@ function M.open_log(bufnr)
     log_path = nil,
     bufnr = nil,
   }
+end
+
+---Enable live inline math formula previews.
+---@param bufnr integer | nil
+---@return boolean enabled
+function M.math_preview_start(bufnr)
+  local enabled = math_preview.start(bufnr)
+  vim.notify("nuxifier: math preview enabled", vim.log.levels.INFO)
+  return enabled
+end
+
+---Disable live inline math formula previews.
+---@return boolean enabled
+function M.math_preview_stop()
+  local enabled = math_preview.stop()
+  vim.notify("nuxifier: math preview disabled", vim.log.levels.INFO)
+  return enabled
+end
+
+---Toggle live inline math formula previews on or off.
+---@param bufnr integer | nil
+---@return boolean enabled
+function M.math_preview_toggle(bufnr)
+  local enabled = math_preview.toggle(bufnr)
+  vim.notify("nuxifier: math preview " .. (enabled and "enabled" or "disabled"), vim.log.levels.INFO)
+  return enabled
 end
 
 return M

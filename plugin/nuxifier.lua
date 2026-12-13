@@ -45,6 +45,18 @@ local commands = {
     fn = "open_log",
     desc = "Open the latest TeX build log and diagnostics",
   },
+  NuxifierMathPreviewStart = {
+    fn = "math_preview_start",
+    desc = "Enable live inline math formula previews",
+  },
+  NuxifierMathPreviewStop = {
+    fn = "math_preview_stop",
+    desc = "Disable live inline math formula previews",
+  },
+  NuxifierMathPreviewToggle = {
+    fn = "math_preview_toggle",
+    desc = "Toggle live inline math formula previews",
+  },
 }
 
 for name, spec in pairs(commands) do
@@ -53,22 +65,28 @@ for name, spec in pairs(commands) do
   end, { desc = spec.desc })
 end
 
--- Lazy filetype bootstrap: does not load the full plugin until setup() has configured
--- auto_start or optional shortcuts.
+-- Lazy filetype bootstrap: attaches automatic math_preview directly when enabled, and loads
+-- full auto_start or shortcuts once setup() has configured them.
 local bootstrap_group = vim.api.nvim_create_augroup("nuxifier_bootstrap", { clear = true })
 vim.api.nvim_create_autocmd("FileType", {
   group = bootstrap_group,
   pattern = { "tex", "plaintex", "latex" },
-  desc = "Nuxifier lazy auto-start and optional shortcuts bootstrap",
+  desc = "Nuxifier lazy auto-start, math preview, and optional shortcuts bootstrap",
   callback = function(ev)
-    local ok_cfg, cfg_mod = pcall(require, "nuxifier.config")
-    if not ok_cfg or not cfg_mod.is_configured() then
-      return
-    end
     if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
       return
     end
+    local ok_cfg, cfg_mod = pcall(require, "nuxifier.config")
+    if not ok_cfg then
+      return
+    end
     local cfg = cfg_mod.get()
+    if cfg.math_preview and cfg.math_preview.enabled then
+      require("nuxifier.math").maybe_auto_attach(ev.buf)
+    end
+    if not cfg_mod.is_configured() then
+      return
+    end
     local buf_name = vim.api.nvim_buf_get_name(ev.buf)
     if cfg.auto_start and buf_name ~= "" then
       require("nuxifier").start(ev.buf)
@@ -77,3 +95,12 @@ vim.api.nvim_create_autocmd("FileType", {
     end
   end,
 })
+
+-- Install automatic Insert-mode math preview hooks directly when enabled by default.
+local ok_init_cfg, init_cfg_mod = pcall(require, "nuxifier.config")
+if ok_init_cfg then
+  local init_cfg = init_cfg_mod.get()
+  if init_cfg.math_preview and init_cfg.math_preview.enabled then
+    require("nuxifier.math").maybe_auto_attach()
+  end
+end

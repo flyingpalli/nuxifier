@@ -1,6 +1,7 @@
 ---Health checks for `:checkhealth nuxifier`.
 
 local config = require("nuxifier.config")
+local terminal = require("nuxifier.math.terminal")
 
 local M = {}
 
@@ -248,12 +249,82 @@ local function check_plugin_state(cfg)
   end
 end
 
+local function check_math_preview(cfg)
+  vim.health.start("nuxifier: Live math formula preview")
+
+  local mp = cfg.math_preview or {}
+  vim.health.info(
+    string.format(
+      "Enabled=%s, Insert=%s, Normal=%s, Placeholder=%s, Debounce=%dms, Backend=%s, Protocol=%s",
+      tostring(mp.enabled),
+      tostring(mp.show_in_insert),
+      tostring(mp.show_in_normal),
+      tostring(mp.placeholder),
+      tonumber(mp.debounce_ms) or 50,
+      tostring(mp.backend),
+      tostring(mp.protocol)
+    )
+  )
+
+  check_binary("latex", "LaTeX (DVI IPC worker)", "warn", { "--version" }, "Install texlive-latex-base for fast dvi_ipc math previews")
+  check_binary("dvipng", "dvipng", "warn", { "--version" }, "Install dvipng for <10ms live formula rasterization")
+  check_binary("pdftocairo", "pdftocairo", "info", { "-v" }, "Install poppler-utils for pdf_oneshot fallback rasterization")
+
+  local detected = terminal.detect_protocol(mp.protocol)
+  if detected ~= "none" then
+    vim.health.ok("Resolved graphics protocol: " .. detected)
+  else
+    vim.health.info("No graphics protocol detected in current environment (expected in headless runs)")
+  end
+
+  if terminal.is_x11_cairo_available() then
+    vim.health.ok("LuaJIT FFI libX11 + libcairo available (supports Alacritty and X11 terminals)")
+  else
+    vim.health.info("LuaJIT FFI libX11 + libcairo unavailable")
+  end
+
+  local metrics = terminal.get_tty_metrics(false)
+  vim.health.info(
+    string.format(
+      "Terminal cell metrics: %.1fx%.1f px via %s (pixel_size=%s, grid %dx%d cells, %dx%d px)",
+      metrics.cell_w,
+      metrics.cell_h,
+      tostring(metrics.tty_path or "/dev/tty"),
+      tostring(metrics.has_pixel_size),
+      metrics.cols,
+      metrics.rows,
+      metrics.xpixel,
+      metrics.ypixel
+    )
+  )
+  local alac_pad = terminal.detect_alacritty_padding(false)
+  if alac_pad then
+    vim.health.info(
+      string.format(
+        "Detected Alacritty padding: x=%d, y=%d, dynamic_padding=%s",
+        alac_pad.x,
+        alac_pad.y,
+        tostring(alac_pad.dynamic)
+      )
+    )
+  end
+
+  if vim.env.TMUX and vim.env.TMUX ~= "" then
+    if terminal.is_tmux_passthrough_enabled() then
+      vim.health.ok("tmux allow-passthrough is enabled")
+    elseif detected ~= "x11" then
+      vim.health.warn("tmux allow-passthrough is off", { "Add `set -g allow-passthrough on` to ~/.tmux.conf" })
+    end
+  end
+end
+
 ---Entrypoint invoked by `:checkhealth nuxifier`.
 function M.check()
   local cfg = config.get()
   check_neovim()
   check_tex_toolchain(cfg)
   check_viewer_and_ipc(cfg)
+  check_math_preview(cfg)
   check_shadow_storage(cfg)
   check_plugin_state(cfg)
 end

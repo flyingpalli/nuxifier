@@ -11,6 +11,7 @@
 - **Partial-document fast path**: Optionally compiles only the cursor-enclosing Beamer `frame`, `\subsection`, `\section`, or `\chapter` with `-jobname=partial`, `\nofiles`, and read-only `main.aux` / `main.bbl` import so `\ref`, `\eqref`, and `\cite` keep resolving without overwriting `main.aux`.
 - **Non-destructive atomic PDF swaps**: Validates `%PDF-` header and `%%EOF` trailer before atomically renaming into `live/<jobname>.pdf` and `live/<jobname>.synctex.gz`. Syntax errors mid-edit never blank or corrupt the open viewer window.
 - **Async diagnostics, log view, and outline**: Parses `-file-line-error`, LaTeX/package/class warnings, and Biber/BibTeX diagnostics asynchronously into `vim.diagnostic` with shadow-to-real path and partial line-offset translation.
+- **Live Insert-mode math formula preview**: Automatically previews closed and unclosed math spans (`$...`, `$$...`, `\(...`, `\[...`, `align`, `equation`, `gather`, `multline`) right above the formula while typing in Insert mode, rendering unfinished slots with gray placeholder boxes via a persistent `latex -ipc` and `dvipng --follow` worker pair (`pdf_oneshot` fallback for `lualatex` and `xelatex`) and displaying inline via an X11 Cairo child-window overlay (Alacritty and X11 terminals) or Kitty, iTerm2, and Sixel terminal graphics protocols.
 
 ## Requirements
 
@@ -36,6 +37,9 @@
     "NuxifierForwardSync",
     "NuxifierOutline",
     "NuxifierLog",
+    "NuxifierMathPreviewStart",
+    "NuxifierMathPreviewStop",
+    "NuxifierMathPreviewToggle",
   },
   opts = {
     -- Optional overrides; all defaults are shown below.
@@ -138,6 +142,7 @@ require("nuxifier").setup({
       full_build = "b",
       rebuild_preamble = "p",
       toggle_partial = "s",
+      toggle_math_preview = "m",
       forward_sync = "v",
       outline = "o",
       log = "l",
@@ -154,6 +159,25 @@ require("nuxifier").setup({
     path = nil,                   -- Path to starter .tex file (e.g. "~/latex/script_template.tex")
     filename = "main.tex",        -- Target basename eligible for starter template population
     require_empty_dir = true,     -- Require the parent directory to contain no other files
+  },
+
+  math_preview = {
+    enabled = true,                      -- Start Insert-mode formula preview automatically on TeX buffers
+    show_in_insert = true,               -- Show live preview while typing inside math mode
+    show_in_normal = false,              -- Hide preview outside Insert mode by default
+    debounce_ms = 50,                    -- Short debounce (ms) for live formula updates
+    protocol = "auto",                   -- "auto" | "x11" | "kitty" | "kitty_unicode" | "iterm2" | "sixel" | "none"
+    backend = "auto",                    -- "auto" | "dvi_ipc" | "pdf_oneshot"
+    dpi = 220,                           -- Rasterization DPI for dvipng and pdftocairo
+    max_width_cols = 72,                 -- Maximum preview width in terminal columns
+    max_height_rows = 14,                -- Maximum preview height in terminal rows
+    position = "above",                  -- "above" | "below" (auto-flips near window edges)
+    border = "rounded",                  -- "none" | "single" | "rounded" | "solid" | "double"
+    placeholder = "box",                 -- "box" | "empty" (gray box for unfinished macro and script slots)
+    keep_last_on_error = true,           -- Preserve previous valid formula image across transient errors
+    defer_full_build_on_unclosed = true, -- Suppress full compile_in_insert while a math span is unclosed
+    disable_cmp_in_math = true,          -- Disable nvim-cmp suggestions inside LaTeX math spans
+    x11_padding = "auto",                -- "auto" (reads Alacritty padding + Xft.dpi) or { pad_x, pad_y } px
   },
 })
 ```
@@ -175,6 +199,9 @@ By default (`preamble.mode = "auto"`), `nuxifier.nvim` automatically splits the 
 | `:NuxifierForwardSync` | `require("nuxifier").forward_sync(bufnr?)` | Jump Zathura to the current cursor position via SyncTeX. |
 | `:NuxifierOutline` | `require("nuxifier").outline(bufnr?)` | Open picker (or quickfix fallback) of chapters, sections, frames, and labels. |
 | `:NuxifierLog` | `require("nuxifier").open_log(bufnr?)` | Open parsed diagnostics in quickfix, or open the latest build log buffer. |
+| `:NuxifierMathPreviewStart` | `require("nuxifier").math_preview_start(bufnr?)` | Enable live inline math formula previews. |
+| `:NuxifierMathPreviewStop` | `require("nuxifier").math_preview_stop()` | Disable live inline math formula previews and stop math workers. |
+| `:NuxifierMathPreviewToggle` | `require("nuxifier").math_preview_toggle(bufnr?)` | Toggle live inline math formula previews on or off. |
 
 ## Optional Shortcuts and VimTeX Coexistence
 
@@ -216,6 +243,7 @@ By default (`preamble.mode = "auto"`), `nuxifier.nvim` automatically splits the 
   errors = 0,
   warnings = 0,
   partial_enabled = false,
+  math_preview_active = true,
 }
 ```
 
