@@ -31,6 +31,117 @@ local installed_cmp_ref = nil
 ---@type table<string, function>
 local installed_cmp_preds = {}
 
+---@type { bufnr: integer | nil, tick: integer | nil, lines: string[] | nil, doc_structure: table | nil }
+local buf_cache = {
+  bufnr = nil,
+  tick = nil,
+  lines = nil,
+  doc_structure = nil,
+}
+
+---@type { bufnr: integer | nil, tick: integer | nil, row: integer | nil, col: integer | nil, mode: string | nil, span: NuxifierMathSpan | nil }
+local span_cache = {
+  bufnr = nil,
+  tick = nil,
+  row = nil,
+  col = nil,
+  mode = nil,
+  span = nil,
+}
+
+---@type { bufnr: integer | nil, buf_name: string | nil, engine_cfg: string | nil, header_sig: string | nil, project: NuxifierProject | nil }
+local project_cache = {
+  bufnr = nil,
+  buf_name = nil,
+  engine_cfg = nil,
+  header_sig = nil,
+  project = nil,
+}
+
+local function reset_caches()
+  buf_cache.bufnr = nil
+  buf_cache.tick = nil
+  buf_cache.lines = nil
+  buf_cache.doc_structure = nil
+  span_cache.bufnr = nil
+  span_cache.tick = nil
+  span_cache.row = nil
+  span_cache.col = nil
+  span_cache.mode = nil
+  span_cache.span = nil
+  project_cache.bufnr = nil
+  project_cache.buf_name = nil
+  project_cache.engine_cfg = nil
+  project_cache.header_sig = nil
+  project_cache.project = nil
+end
+
+---Fetch cached buffer lines and document structure for `bufnr`, refreshing only on changedtick change.
+---@param bufnr integer
+---@return string[] lines
+---@return table doc_structure
+---@return integer tick
+local function get_buf_snapshot(bufnr)
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  if buf_cache.bufnr == bufnr and buf_cache.tick == tick and buf_cache.lines and buf_cache.doc_structure then
+    return buf_cache.lines, buf_cache.doc_structure, tick
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local doc_structure = scanner.analyze_document_structure(lines)
+  buf_cache.bufnr = bufnr
+  buf_cache.tick = tick
+  buf_cache.lines = lines
+  buf_cache.doc_structure = doc_structure
+  return lines, doc_structure, tick
+end
+
+---Scan the math span enclosing the cursor in `bufnr`, deduplicating repeated calls on the same tick and cursor.
+---@param bufnr integer
+---@param mode_override "i" | "n" | nil
+---@return NuxifierMathSpan | nil span
+---@return integer | nil cursor_row
+---@return integer | nil cursor_col
+---@return string[] | nil lines
+local function scan_cursor_cached(bufnr, mode_override)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil, nil, nil, nil
+  end
+  local win = vim.api.nvim_get_current_win()
+  if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= bufnr then
+    return nil, nil, nil, nil
+  end
+  local pos = vim.api.nvim_win_get_cursor(win)
+  local row, col = pos[1], pos[2]
+  local scan_mode = mode_override
+  if not scan_mode then
+    local m = vim.api.nvim_get_mode().mode or "n"
+    scan_mode = (vim.startswith(m, "i") or vim.startswith(m, "R")) and "i" or "n"
+  end
+
+  local lines, doc_structure, tick = get_buf_snapshot(bufnr)
+  if
+    span_cache.bufnr == bufnr
+    and span_cache.tick == tick
+    and span_cache.row == row
+    and span_cache.col == col
+    and span_cache.mode == scan_mode
+  then
+    return span_cache.span, row, col, lines
+  end
+
+  local span = scanner.find_math_at_cursor(lines, row, col, {
+    mode = scan_mode,
+    doc_structure = doc_structure,
+  })
+  span_cache.bufnr = bufnr
+  span_cache.tick = tick
+  span_cache.row = row
+  span_cache.col = col
+  span_cache.mode = scan_mode
+  span_cache.span = span
+  return span, row, col, lines
+end
+
 ---Safely stop and close a libuv timer.
 ---@param timer any
 local function close_timer(timer)
@@ -90,25 +201,55 @@ end
 ---Resolve a `NuxifierProject` for `bufnr`, falling back to a standalone scratch project for bare TeX snippets.
 ---@param bufnr integer
 ---@param cfg NuxifierConfig
+---@param buf_lines string[] | nil
 ---@return NuxifierProject
-local function resolve_or_fallback_project(bufnr, cfg)
-  local detected = root.detect(bufnr, cfg)
-  if detected then
-    return detected
-  end
+local function resolve_or_fallback_project(bufnr, cfg, buf_lines)
   local buf_name = vim.api.nvim_buf_get_name(bufnr)
-  local abs_name = (buf_name ~= "") and vim.fs.normalize(vim.fn.fnamemodify(buf_name, ":p")) or ""
-  local root_dir = (abs_name ~= "") and vim.fs.dirname(abs_name) or vim.fn.getcwd()
-  local main_tex = (abs_name ~= "") and abs_name or vim.fs.joinpath(root_dir, "__nuxifier_scratch.tex")
-  local engine = (cfg.compiler.engine ~= "auto") and cfg.compiler.engine or "pdflatex"
-  local hash = vim.fn.sha256("math_scratch|" .. main_tex .. "|" .. tostring(bufnr)):sub(1, 16)
-  return {
-    root_dir = root_dir,
-    main_tex = main_tex,
-    jobname = "math_scratch",
-    engine = engine,
-    project_hash = hash,
-  }
+  local engine_cfg = (cfg.compiler and cfg.compiler.engine) or "auto"
+  local header_parts = {}
+  if type(buf_lines) == "table" then
+    local limit = math.min(#buf_lines, 20)
+    for i = 1, limit do
+      header_parts[i] = buf_lines[i] or ""
+    end
+  end
+  local header_sig = table.concat(header_parts, "\n")
+
+  if
+    project_cache.bufnr == bufnr
+    and project_cache.buf_name == buf_name
+    and project_cache.engine_cfg == engine_cfg
+    and project_cache.header_sig == header_sig
+    and project_cache.project ~= nil
+  then
+    return project_cache.project
+  end
+
+  local detected = root.detect(bufnr, cfg)
+  local project
+  if detected then
+    project = detected
+  else
+    local abs_name = (buf_name ~= "") and vim.fs.normalize(vim.fn.fnamemodify(buf_name, ":p")) or ""
+    local root_dir = (abs_name ~= "") and vim.fs.dirname(abs_name) or vim.fn.getcwd()
+    local main_tex = (abs_name ~= "") and abs_name or vim.fs.joinpath(root_dir, "__nuxifier_scratch.tex")
+    local engine = (engine_cfg ~= "auto") and engine_cfg or "pdflatex"
+    local hash = vim.fn.sha256("math_scratch|" .. main_tex .. "|" .. tostring(bufnr)):sub(1, 16)
+    project = {
+      root_dir = root_dir,
+      main_tex = main_tex,
+      jobname = "math_scratch",
+      engine = engine,
+      project_hash = hash,
+    }
+  end
+
+  project_cache.bufnr = bufnr
+  project_cache.buf_name = buf_name
+  project_cache.engine_cfg = engine_cfg
+  project_cache.header_sig = header_sig
+  project_cache.project = project
+  return project
 end
 
 ---Cancel pending debounce timer and hide the floating preview immediately.
@@ -116,7 +257,10 @@ function M.clear_preview()
   req_seq = req_seq + 1
   close_timer(debounce_timer)
   debounce_timer = nil
-  ui.hide()
+  local st = ui.get_state()
+  if st.visible or st.win ~= nil then
+    ui.hide()
+  end
 end
 
 ---Return whether the cursor in `bufnr` currently sits inside any closed or unclosed math span.
@@ -125,21 +269,7 @@ end
 ---@return boolean
 function M.is_cursor_in_math(bufnr, mode_override)
   local target_buf = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
-  if not vim.api.nvim_buf_is_valid(target_buf) then
-    return false
-  end
-  local win = vim.api.nvim_get_current_win()
-  if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= target_buf then
-    return false
-  end
-  local pos = vim.api.nvim_win_get_cursor(win)
-  local lines = vim.api.nvim_buf_get_lines(target_buf, 0, -1, false)
-  local scan_mode = mode_override
-  if not scan_mode then
-    local m = vim.api.nvim_get_mode().mode or "n"
-    scan_mode = (vim.startswith(m, "i") or vim.startswith(m, "R")) and "i" or "n"
-  end
-  return scanner.find_math_at_cursor(lines, pos[1], pos[2], { mode = scan_mode }) ~= nil
+  return scan_cursor_cached(target_buf, mode_override) ~= nil
 end
 
 ---Lazily install a filetype `enabled` predicate into `nvim-cmp` (without force-loading `cmp`)
@@ -248,18 +378,7 @@ end
 ---@param bufnr integer
 ---@return boolean
 function M.has_unclosed_math_at_cursor(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) then
-    return false
-  end
-  local win = vim.api.nvim_get_current_win()
-  if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= bufnr then
-    return false
-  end
-  local pos = vim.api.nvim_win_get_cursor(win)
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local m = vim.api.nvim_get_mode().mode or "n"
-  local scan_mode = (vim.startswith(m, "i") or vim.startswith(m, "R")) and "i" or "n"
-  local span = scanner.find_math_at_cursor(lines, pos[1], pos[2], { mode = scan_mode })
+  local span = scan_cursor_cached(bufnr, nil)
   return (span ~= nil) and (span.closed == false)
 end
 
@@ -305,12 +424,9 @@ local function execute_update(bufnr, mode_override, on_done)
   end
 
   local scan_mode = is_insert and "i" or "n"
-  local pos = vim.api.nvim_win_get_cursor(win)
-  local cursor_row, cursor_col = pos[1], pos[2]
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local span = scanner.find_math_at_cursor(lines, cursor_row, cursor_col, { mode = scan_mode })
+  local span, cursor_row, _, lines = scan_cursor_cached(bufnr, scan_mode)
 
-  if not span or vim.trim(span.raw_tex or "") == "" then
+  if not span or not cursor_row or vim.trim(span.raw_tex or "") == "" then
     M.clear_preview()
     if on_done then
       on_done(false)
@@ -318,7 +434,7 @@ local function execute_update(bufnr, mode_override, on_done)
     return
   end
 
-  local project = resolve_or_fallback_project(bufnr, cfg)
+  local project = resolve_or_fallback_project(bufnr, cfg, lines)
   local pre = renderer.extract_math_preamble(project, "dvi_ipc")
   local prep = sanitize.prepare(span, {
     placeholder = mp.placeholder,
@@ -348,6 +464,8 @@ local function execute_update(bufnr, mode_override, on_done)
     dpi = mp.dpi,
     fg_hex = fg_hex,
     bg_hex = render_bg,
+    ws = ws,
+    pre_dvi = pre,
   }, function(res)
     if my_seq ~= req_seq then
       if on_done then
@@ -440,9 +558,7 @@ function M.trigger(bufnr, immediate, mode_override, on_done)
     local raw_mode = mode_override or (vim.api.nvim_get_mode().mode or "n")
     local is_insert = (raw_mode == "i") or vim.startswith(raw_mode, "i") or vim.startswith(raw_mode, "R")
     local scan_mode = is_insert and "i" or "n"
-    local pos = vim.api.nvim_win_get_cursor(win)
-    local lines = vim.api.nvim_buf_get_lines(target_buf, 0, -1, false)
-    local span = scanner.find_math_at_cursor(lines, pos[1], pos[2], { mode = scan_mode })
+    local span = scan_cursor_cached(target_buf, scan_mode)
     if not span or vim.trim(span.raw_tex or "") == "" then
       M.clear_preview()
       if on_done then
@@ -541,7 +657,10 @@ function M.ensure_global_autocmds()
   vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave", "BufUnload", "TabLeave", "CmdlineEnter" }, {
     group = math_augroup,
     desc = "Nuxifier math: hide preview float on window, buffer, tab, or cmdline leave",
-    callback = function()
+    callback = function(ev)
+      if ev.event == "BufUnload" and (buf_cache.bufnr == ev.buf or project_cache.bufnr == ev.buf) then
+        reset_caches()
+      end
       if ui.get_state().visible then
         M.clear_preview()
       end
@@ -622,6 +741,7 @@ end
 ---@param cfg NuxifierConfig
 function M.on_setup(cfg)
   runtime_override = nil
+  reset_caches()
   M.ensure_global_autocmds()
   M.ensure_cmp_math_guard()
   if not (cfg.math_preview and cfg.math_preview.enabled) then
@@ -651,6 +771,7 @@ function M.shutdown()
     math_augroup = nil
   end
   runtime_override = nil
+  reset_caches()
   installed_cmp_ref = nil
   installed_cmp_preds = {}
 end

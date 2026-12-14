@@ -4,6 +4,7 @@ local config = require("nuxifier.config")
 local parser = require("nuxifier.parser")
 local partial = require("nuxifier.partial")
 local preamble = require("nuxifier.preamble")
+local root = require("nuxifier.root")
 local shadow = require("nuxifier.shadow")
 
 ---@class NuxifierBuildRequest
@@ -2344,6 +2345,9 @@ local function start_run(entry, req, callbacks)
 
     local main_lines = split_tex_lines(tex_content)
     run.orig_main_lines = main_lines
+    local detected_engine = root.detect_engine(project.main_tex, main_lines, run.cfg)
+    project.engine = detected_engine
+    entry.project.engine = detected_engine
 
     if run.req.mode == "partial" and run.partial_slice then
       local _, doc_line = partial.extract_preamble(main_lines)

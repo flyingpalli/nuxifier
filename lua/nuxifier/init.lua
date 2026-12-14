@@ -588,7 +588,6 @@ local function attach_buffer_to_session(session, bufnr, cfg)
       then
         return
       end
-      live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
       ---@type NuxifierBuildRequest
       local req = {

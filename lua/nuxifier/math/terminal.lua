@@ -66,6 +66,11 @@ local x11_cairo_ok = nil
 ---@type table<string, string> | nil
 local tmux_env_cache = nil
 
+---@type { top: integer, left: integer, expires_ns: integer } | nil
+local tmux_offset_cache = nil
+
+local TMUX_OFFSET_TTL_NS = 500 * 1e6
+
 ---@type { checked: boolean, value: { x: integer, y: integer, dynamic: boolean } | nil }
 local alacritty_pad_cache = { checked = false, value = nil }
 
@@ -189,23 +194,34 @@ local function get_tmux_outer_env()
   return tmux_env_cache
 end
 
----Query `tmux` pane top-left cell offset `(top, left)` when inside `$TMUX`.
+---Query `tmux` pane top-left cell offset `(top, left)` when inside `$TMUX` (cached briefly to avoid blocking per-frame waits).
 ---@return integer top_offset
 ---@return integer left_offset
 local function get_tmux_pane_offset()
   if not vim.env.TMUX or vim.env.TMUX == "" or vim.fn.executable("tmux") ~= 1 then
     return 0, 0
   end
+  local now = vim.uv.hrtime()
+  if tmux_offset_cache and now < tmux_offset_cache.expires_ns then
+    return tmux_offset_cache.top, tmux_offset_cache.left
+  end
+  local top_off, left_off = 0, 0
   local ok, res = pcall(function()
     return vim.system({ "tmux", "display-message", "-p", "#{pane_top},#{pane_left}" }, { text = true }):wait(800)
   end)
   if ok and res and res.code == 0 and type(res.stdout) == "string" then
     local top_s, left_s = vim.trim(res.stdout):match("^(%d+),(%d+)$")
     if top_s and left_s then
-      return tonumber(top_s) or 0, tonumber(left_s) or 0
+      top_off = tonumber(top_s) or 0
+      left_off = tonumber(left_s) or 0
     end
   end
-  return 0, 0
+  tmux_offset_cache = {
+    top = top_off,
+    left = left_off,
+    expires_ns = now + TMUX_OFFSET_TTL_NS,
+  }
+  return top_off, left_off
 end
 
 ---Check whether `tmux` `allow-passthrough` is enabled (`on` or `all`).
@@ -507,9 +523,10 @@ function M.get_tty_metrics(force_refresh)
   return cached_metrics
 end
 
----Invalidate cached `TIOCGWINSZ` metrics (called on `VimResized`).
+---Invalidate cached `TIOCGWINSZ` metrics and tmux pane offsets (called on `VimResized`).
 function M.invalidate_metrics()
   cached_metrics = nil
+  tmux_offset_cache = nil
 end
 
 ---Compute target `(cols, rows)` cell dimensions for an image of `(width_px, height_px)`.
@@ -982,6 +999,7 @@ function M.shutdown()
   end
   cached_metrics = nil
   tmux_env_cache = nil
+  tmux_offset_cache = nil
   alacritty_pad_cache = { checked = false, value = nil }
 end
 

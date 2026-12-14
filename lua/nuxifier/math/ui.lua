@@ -420,6 +420,9 @@ end
 
 ---Hide the active math preview float and erase any terminal/X11 image overlay.
 function M.hide()
+  local had_win = state.win ~= nil and vim.api.nvim_win_is_valid(state.win)
+  local had_ui = state.visible or had_win
+
   if state.visible and state.protocol then
     terminal.clear(state.protocol, state.image_id)
   end
@@ -427,12 +430,12 @@ function M.hide()
   state.content_hash = nil
   state.span = nil
 
-  if state.win and vim.api.nvim_win_is_valid(state.win) then
+  if had_win then
     pcall(vim.api.nvim_win_close, state.win, true)
   end
   state.win = nil
 
-  if #vim.api.nvim_list_uis() > 0 then
+  if had_ui and #vim.api.nvim_list_uis() > 0 then
     pcall(vim.cmd, "redraw")
   end
 end

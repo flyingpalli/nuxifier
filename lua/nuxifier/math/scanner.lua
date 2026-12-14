@@ -21,6 +21,7 @@
 ---@field mode "i" | "n" | nil Editor mode ("i" default clamps unclosed spans at cursor_col).
 ---@field lookback_lines integer | nil Max lines to scan above cursor for environments (default 300).
 ---@field lookahead_lines integer | nil Max lines to scan below cursor for environments (default 150).
+---@field doc_structure { body_start: integer | nil, body_end: integer | nil, verbatim_ranges: { start_row: integer, end_row: integer }[] } | nil Optional precomputed document structure cache.
 
 local M = {}
 
@@ -226,52 +227,64 @@ local function analyze_document_structure(lines)
   local verbatim_ranges = {}
 
   for lnum, raw in ipairs(lines) do
-    local line = (raw or ""):gsub("\r$", "")
-    if in_verbatim then
-      if line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
-        table.insert(verbatim_ranges, { start_row = verb_start, end_row = lnum })
-        in_verbatim = nil
-        verb_start = nil
-      end
-    else
-      local code = mask_verb_spans((strip_comment_with_pos(line)))
-      if not saw_documentclass and code:find("\\documentclass%f[%A]") then
-        saw_documentclass = true
-      end
-      local pos = 1
-      local len = #code
-      while pos <= len do
-        local s, e = code:find("\\[%a]+", pos)
-        if not s then
-          break
+    if type(raw) == "string" and raw ~= "" then
+      if in_verbatim then
+        if raw:find("\\end", 1, true) then
+          local line = raw:gsub("\r$", "")
+          if line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
+            table.insert(verbatim_ranges, { start_row = verb_start, end_row = lnum })
+            in_verbatim = nil
+            verb_start = nil
+          end
         end
-        local cmd = code:sub(s + 1, e)
-        pos = e + 1
-        if not is_escaped_backslash(code, s) then
-          if cmd == "begin" then
-            local env_name, after_env = parse_braced_arg(code, pos)
-            if env_name then
-              pos = after_env
-              local trimmed = vim.trim(env_name)
-              if VERBATIM_ENVS[trimmed] then
-                if code:find("\\end%s*{%s*" .. escape_lua_pattern(trimmed) .. "%s*}", pos) then
-                  table.insert(verbatim_ranges, { start_row = lnum, end_row = lnum })
-                else
-                  in_verbatim = trimmed
-                  verb_start = lnum
-                end
+      elseif raw:find("\\", 1, true) then
+        local maybe_begin = raw:find("\\begin", 1, true) ~= nil
+        local maybe_end = raw:find("\\end", 1, true) ~= nil
+        local maybe_docclass = (not saw_documentclass) and (raw:find("\\documentclass", 1, true) ~= nil)
+        if maybe_begin or maybe_end or maybe_docclass then
+          local line = raw:gsub("\r$", "")
+          local code = mask_verb_spans((strip_comment_with_pos(line)))
+          if maybe_docclass and code:find("\\documentclass%f[%A]") then
+            saw_documentclass = true
+          end
+          if maybe_begin or maybe_end then
+            local pos = 1
+            local len = #code
+            while pos <= len do
+              local s, e = code:find("\\[%a]+", pos)
+              if not s then
                 break
-              elseif trimmed == "document" and not doc_start then
-                doc_start = lnum
               end
-            end
-          elseif cmd == "end" then
-            local env_name, after_env = parse_braced_arg(code, pos)
-            if env_name then
-              pos = after_env
-              if vim.trim(env_name) == "document" and not doc_end then
-                if not doc_start or lnum >= doc_start then
-                  doc_end = lnum
+              local cmd = code:sub(s + 1, e)
+              pos = e + 1
+              if not is_escaped_backslash(code, s) then
+                if cmd == "begin" then
+                  local env_name, after_env = parse_braced_arg(code, pos)
+                  if env_name then
+                    pos = after_env
+                    local trimmed = vim.trim(env_name)
+                    if VERBATIM_ENVS[trimmed] then
+                      if code:find("\\end%s*{%s*" .. escape_lua_pattern(trimmed) .. "%s*}", pos) then
+                        table.insert(verbatim_ranges, { start_row = lnum, end_row = lnum })
+                      else
+                        in_verbatim = trimmed
+                        verb_start = lnum
+                      end
+                      break
+                    elseif trimmed == "document" and not doc_start then
+                      doc_start = lnum
+                    end
+                  end
+                elseif cmd == "end" then
+                  local env_name, after_env = parse_braced_arg(code, pos)
+                  if env_name then
+                    pos = after_env
+                    if vim.trim(env_name) == "document" and not doc_end then
+                      if not doc_start or lnum >= doc_start then
+                        doc_end = lnum
+                      end
+                    end
+                  end
                 end
               end
             end
@@ -292,6 +305,18 @@ local function analyze_document_structure(lines)
   local b_start = doc_start and (doc_start + 1) or 1
   local b_end = doc_end and (doc_end - 1) or #lines
   return b_start, b_end, verbatim_ranges
+end
+
+---Precompute document body bounds and verbatim intervals for reuse across cursor moves.
+---@param lines string[]
+---@return { body_start: integer | nil, body_end: integer | nil, verbatim_ranges: { start_row: integer, end_row: integer }[] }
+function M.analyze_document_structure(lines)
+  local body_start, body_end, verbatim_ranges = analyze_document_structure(lines)
+  return {
+    body_start = body_start,
+    body_end = body_end,
+    verbatim_ranges = verbatim_ranges,
+  }
 end
 
 ---Check whether `row` falls inside any recorded multi-line verbatim range.
@@ -355,8 +380,9 @@ end
 local function tokenize_block_delims(lines, start_row, end_row, verbatim_ranges)
   local tokens = {}
   for r = start_row, end_row do
-    if not is_row_in_verbatim(verbatim_ranges, r) then
-      local code = mask_verb_spans((strip_comment_with_pos(lines[r] or "")))
+    local raw_line = lines[r]
+    if type(raw_line) == "string" and raw_line:find("\\", 1, true) and not is_row_in_verbatim(verbatim_ranges, r) then
+      local code = mask_verb_spans((strip_comment_with_pos(raw_line)))
       local pos = 1
       local len = #code
       while pos <= len do
@@ -1002,7 +1028,14 @@ function M.find_math_at_cursor(lines, cursor_row, cursor_col, opts)
   local raw_line = (lines[row] or ""):gsub("\r$", "")
   local col = math.max(0, math.min(math.floor(cursor_col), #raw_line))
 
-  local body_start, body_end, verbatim_ranges = analyze_document_structure(lines)
+  local body_start, body_end, verbatim_ranges
+  if type(resolved_opts.doc_structure) == "table" then
+    body_start = resolved_opts.doc_structure.body_start
+    body_end = resolved_opts.doc_structure.body_end
+    verbatim_ranges = resolved_opts.doc_structure.verbatim_ranges or {}
+  else
+    body_start, body_end, verbatim_ranges = analyze_document_structure(lines)
+  end
   if not body_start or not body_end or row < body_start or row > body_end then
     return nil
   end

@@ -11,6 +11,8 @@ local shadow = require("nuxifier.shadow")
 ---@field dpi integer | nil
 ---@field fg_hex string | nil 6-digit hex RGB without `#` (e.g. "cdd6f4").
 ---@field bg_hex string | nil Optional solid background 6-digit hex RGB, or nil for transparent.
+---@field ws NuxifierWorkspace | nil Optional pre-ensured shadow workspace.
+---@field pre_dvi { lines: string[], hash: string, macro_arities: table<string, integer> } | nil Optional precomputed dvi_ipc preamble.
 
 ---@class NuxifierMathRenderResult
 ---@field ok boolean
@@ -138,7 +140,44 @@ local lru = {
 ---@type table<string, table>
 local project_workers = {}
 
+---@type table<string, boolean>
+local executable_cache = {}
+
+---@type table<string, { main_sig: string, deps: table<string, string>, result: { lines: string[], hash: string, macro_arities: table<string, integer> } }>
+local preamble_cache = {}
+
 local oneshot_seq = 0
+
+---@param bin string
+---@return boolean
+local function has_executable(bin)
+  if executable_cache[bin] == nil then
+    executable_cache[bin] = vim.fn.executable(bin) == 1
+  end
+  return executable_cache[bin]
+end
+
+---Compute a fast change signature for an absolute path (buffer changedtick if loaded, else stat mtime/size).
+---@param abs_path string
+---@return string
+local function file_change_sig(abs_path)
+  local target = vim.fs.normalize(abs_path)
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
+      local bname = vim.api.nvim_buf_get_name(bufnr)
+      if bname ~= "" and vim.fs.normalize(bname) == target then
+        return "buf:" .. tostring(bufnr) .. ":" .. tostring(vim.api.nvim_buf_get_changedtick(bufnr))
+      end
+    end
+  end
+  local st = vim.uv.fs_stat(target)
+  if not st then
+    return "missing"
+  end
+  local sec = st.mtime and st.mtime.sec or 0
+  local nsec = st.mtime and st.mtime.nsec or 0
+  return string.format("disk:%d:%d:%d", st.size or 0, sec, nsec)
+end
 
 ---Safely stop and close a libuv handle.
 ---@param handle any
@@ -387,6 +426,21 @@ local function strip_tex_comment(line)
   return clean
 end
 
+---Extract raw preamble slice signature (lines before `\begin{document}`) without full parsing.
+---@param main_lines string[]
+---@return string
+local function raw_preamble_signature(main_lines)
+  local parts = {}
+  for idx = 1, #main_lines do
+    local line = main_lines[idx] or ""
+    if line:find("\\begin", 1, true) and strip_tex_comment(line):find("\\begin%s*{%s*document%s*}") then
+      break
+    end
+    parts[#parts + 1] = line
+  end
+  return table.concat(parts, "\n")
+end
+
 ---Read lines of an absolute path, preferring a loaded dirty Neovim buffer over disk.
 ---@param abs_path string
 ---@return string[] | nil
@@ -464,13 +518,31 @@ end
 function M.extract_math_preamble(project, backend_mode)
   local blocked_pkgs = (backend_mode == "dvi_ipc") and DVI_UNSAFE_PACKAGES or PDF_FILTERED_PACKAGES
   local root_dir = normalize_abs(project.root_dir)
-  local main_lines = read_lines_prefer_buf(project.main_tex) or {}
+  local main_norm = normalize_abs(project.main_tex)
+  local main_lines = read_lines_prefer_buf(main_norm) or {}
+
+  local cache_key = main_norm .. "|" .. tostring(backend_mode) .. "|" .. tostring(project.engine or "pdflatex")
+  local main_sig = raw_preamble_signature(main_lines)
+  local cached = preamble_cache[cache_key]
+  if cached and cached.main_sig == main_sig then
+    local deps_valid = true
+    for dep_path, dep_sig in pairs(cached.deps) do
+      if file_change_sig(dep_path) ~= dep_sig then
+        deps_valid = false
+        break
+      end
+    end
+    if deps_valid then
+      return cached.result
+    end
+  end
 
   local out = {
     "\\documentclass[12pt]{article}",
   }
   local all_raw_preamble = {}
   local visited = {}
+  local dep_sigs = {}
   local saw_amsmath = false
   local saw_amssymb = false
   local saw_xcolor = false
@@ -513,6 +585,7 @@ function M.extract_math_preamble(project, backend_mode)
           local resolved = resolve_local_input(root_dir, cur_dir, input_target)
           if resolved and not visited[resolved] then
             visited[resolved] = true
+            dep_sigs[resolved] = file_change_sig(resolved)
             local sub_lines = read_lines_prefer_buf(resolved)
             if sub_lines then
               walk_lines(sub_lines, vim.fs.dirname(resolved), false, depth + 1)
@@ -618,11 +691,17 @@ function M.extract_math_preamble(project, backend_mode)
   local hash = vim.fn.sha256(backend_mode .. "|" .. tostring(project.engine or "pdflatex") .. "|" .. joined)
   local arities = sanitize.extract_macro_arities(all_raw_preamble)
 
-  return {
+  local result = {
     lines = out,
     hash = hash,
     macro_arities = arities,
   }
+  preamble_cache[cache_key] = {
+    main_sig = main_sig,
+    deps = dep_sigs,
+    result = result,
+  }
+  return result
 end
 
 ---Convert a key-value env table into `{ "KEY=VAL", ... }` merged over current environment for `vim.uv.spawn`.
@@ -1223,7 +1302,10 @@ function M.render(project, req, cb)
   end
 
   local cfg = config.get()
-  local ws, ws_err = shadow.ensure(project, cfg)
+  local ws, ws_err = req.ws, nil
+  if not ws then
+    ws, ws_err = shadow.ensure(project, cfg)
+  end
   if not ws then
     vim.schedule(function()
       cb({
@@ -1234,7 +1316,6 @@ function M.render(project, req, cb)
     end)
     return
   end
-  shadow.sync_buffers(ws)
 
   local worker = ensure_worker(project.project_hash)
   local dpi = tonumber(req.dpi) or 220
@@ -1245,12 +1326,12 @@ function M.render(project, req, cb)
   local requested_backend = req.backend or "auto"
   local can_dvi = (project.engine == "pdflatex" or project.engine == nil)
     and not prep.requires_pdf
-    and vim.fn.executable("latex") == 1
-    and vim.fn.executable("dvipng") == 1
+    and has_executable("latex")
+    and has_executable("dvipng")
 
   local use_dvi = (requested_backend == "dvi_ipc") or (requested_backend == "auto" and can_dvi)
   local backend_mode = use_dvi and "dvi_ipc" or "pdf_oneshot"
-  local pre = M.extract_math_preamble(project, backend_mode)
+  local pre = (backend_mode == "dvi_ipc" and req.pre_dvi) or M.extract_math_preamble(project, backend_mode)
 
   if use_dvi and worker.poisoned_dvi[pre.hash] and requested_backend == "auto" then
     use_dvi = false
@@ -1501,12 +1582,15 @@ function M.shutdown()
   end
   lru.keys = {}
   lru.map = {}
+  preamble_cache = {}
+  executable_cache = {}
 end
 
 ---Clear LRU cache (e.g. on ColorScheme or manual preamble rebuild).
 function M.clear_cache()
   lru.keys = {}
   lru.map = {}
+  preamble_cache = {}
 end
 
 return M
