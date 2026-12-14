@@ -1,5 +1,4 @@
 ---SyncTeX forward and inverse search with shadow-to-real path translation.
----See DESIGN.md (SyncTeX Path Translation) and TASKS.md (Slice 6).
 
 local config = require("nuxifier.config")
 
@@ -701,7 +700,7 @@ function M.editor_command(servername)
     return nil
   end
 
-  local lua_expr = "require('nuxifier.synctex').inverse_search([[%{input}]], %{line}, %{column})"
+  local lua_expr = "require('nuxifier.synctex').inverse_search([====[%{input}]====], %{line}, %{column})"
   return string.format("nvim --server %s --remote-lua %q", shell_quote(srv), lua_expr)
 end
 

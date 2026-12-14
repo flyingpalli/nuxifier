@@ -8,6 +8,16 @@ if vim.fn.has("nvim-0.10") ~= 1 then
   return
 end
 
+if vim.fn.has("win32") == 1 then
+  vim.notify("nuxifier.nvim targets Linux and does not support Windows", vim.log.levels.ERROR)
+  return
+elseif vim.fn.has("linux") ~= 1 then
+  vim.notify(
+    "nuxifier.nvim targets Linux (features using /dev/shm, /proc, and Linux ioctl may not work on this OS)",
+    vim.log.levels.WARN
+  )
+end
+
 local commands = {
   NuxifierStart = {
     fn = "start",

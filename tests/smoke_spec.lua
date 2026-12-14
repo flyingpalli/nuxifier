@@ -14,6 +14,13 @@ describe("nuxifier Phase 1 smoke tests", function()
     assert.eq(cfg.compiler.engine, "auto")
     assert.eq(cfg.viewer.name, "zathura")
     assert.eq(cfg.shortcuts.enabled, false, "shortcuts must default to false for VimTeX safety")
+    if type(vim.uv.getuid) == "function" then
+      assert.eq(
+        cfg.shadow.shm_dir,
+        "/dev/shm/nuxifier-nvim-" .. tostring(vim.uv.getuid()),
+        "default shm_dir should be scoped per UID"
+      )
+    end
     assert.truthy(cfg.shadow.fallback_dir and cfg.shadow.fallback_dir ~= "", "fallback_dir should resolve")
 
     -- Verify custom overrides merge and validate.

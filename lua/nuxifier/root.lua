@@ -1,5 +1,4 @@
 ---Project root and TeX engine detection.
----See DESIGN.md (Engine Detection, Module Boundaries) and TASKS.md (Slice 1).
 
 local config = require("nuxifier.config")
 

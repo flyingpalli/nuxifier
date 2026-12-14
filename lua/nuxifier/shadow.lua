@@ -1,5 +1,4 @@
 ---RAM-backed shadow workspace and kpathsea environment builder.
----See DESIGN.md (Shadow Workspace Layout) and TASKS.md (Slice 1).
 
 local config = require("nuxifier.config")
 
@@ -403,17 +402,20 @@ function M.build_env(ws)
     return prefix
   end
 
-  return {
+  local env = {
     TEXINPUTS = with_existing("TEXINPUTS"),
     BIBINPUTS = with_existing("BIBINPUTS"),
     BSTINPUTS = with_existing("BSTINPUTS"),
+    -- Pin PDF metadata timestamps and /ID so byte-identical rebuilds skip redundant viewer reloads
+    -- without setting FORCE_SOURCE_DATE=1 (which would overwrite \today with January 1, 1970).
     SOURCE_DATE_EPOCH = (type(vim.env.SOURCE_DATE_EPOCH) == "string" and vim.env.SOURCE_DATE_EPOCH ~= "")
         and vim.env.SOURCE_DATE_EPOCH
       or "0",
-    FORCE_SOURCE_DATE = (type(vim.env.FORCE_SOURCE_DATE) == "string" and vim.env.FORCE_SOURCE_DATE ~= "")
-        and vim.env.FORCE_SOURCE_DATE
-      or "1",
   }
+  if type(vim.env.FORCE_SOURCE_DATE) == "string" and vim.env.FORCE_SOURCE_DATE ~= "" then
+    env.FORCE_SOURCE_DATE = vim.env.FORCE_SOURCE_DATE
+  end
+  return env
 end
 
 ---Ensure matching subdirectories exist under ws.build_dir for \include targets.

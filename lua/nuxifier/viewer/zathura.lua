@@ -1,5 +1,4 @@
 ---Zathura PDF viewer adapter using D-Bus and SyncTeX CLI flags.
----See DESIGN.md (Viewer Adapter Interface, SyncTeX Path Translation) and TASKS.md (Slice 6).
 
 local config = require("nuxifier.config")
 

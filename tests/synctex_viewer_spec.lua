@@ -341,7 +341,12 @@ describe("Slice 6: SyncTeX translation and viewer adapter", function()
     assert.eq(tokens[3], "--server")
     assert.eq(tokens[4], spaced, "spaced servername must survive shell quoting intact")
     assert.eq(tokens[5], "--remote-lua")
-    assert.eq(tokens[6], "require('nuxifier.synctex').inverse_search([[/tmp/my tex dir/main.tex]], 42, 7)")
+    assert.eq(tokens[6], "require('nuxifier.synctex').inverse_search([====[/tmp/my tex dir/main.tex]====], 42, 7)")
+
+    -- Verify paths containing `]]` remain valid Lua expressions after placeholder substitution.
+    local bracket_lua = tokens[6]:gsub("/tmp/my tex dir/main.tex", "/tmp/notes[[v1]]/main.tex", 1)
+    local loaded_fn, load_err = load(bracket_lua)
+    assert.truthy(loaded_fn ~= nil, "substituted inverse_search Lua chunk must parse cleanly: " .. tostring(load_err))
 
     -- Servername containing a single quote.
     local quoted_srv = "/tmp/user's nvim/nvim.sock"
@@ -526,6 +531,14 @@ describe("Slice 6: SyncTeX translation and viewer adapter", function()
       assert.eq(g_err, nil)
       assert.eq(got, custom)
       assert.truthy(vim.tbl_contains(viewer.list(), "sioyek"))
+
+      -- config.setup() must accept a registered custom viewer name and reject unknown ones.
+      local custom_cfg = config.setup({ viewer = { name = "sioyek" } })
+      assert.eq(custom_cfg.viewer.name, "sioyek")
+      assert.errors(function()
+        config.setup({ viewer = { name = "unregistered_viewer" } })
+      end, "viewer%.name")
+      config.setup({})
 
       got.open("/tmp/doc.pdf", { focus = false })
       assert.eq(#calls, 1)

@@ -1,5 +1,4 @@
 ---Partial-document fast path for enclosing sections, chapters, and Beamer frames.
----See DESIGN.md (Partial-Document Fast Path) and TASKS.md (Slice 5).
 
 ---@alias NuxifierUnitKind "frame" | "subsection" | "section" | "chapter"
 

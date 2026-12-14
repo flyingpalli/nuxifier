@@ -1,5 +1,4 @@
 ---Async TeX log parser, vim.diagnostic publisher, and document outline extractor.
----See DESIGN.md (Async TeX Log Parsing) and TASKS.md (Slice 4).
 
 local config = require("nuxifier.config")
 

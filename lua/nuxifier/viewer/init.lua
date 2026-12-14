@@ -1,5 +1,4 @@
 ---Viewer adapter registry for PDF preview backends (Zathura primary, extensible to Sioyek and MuPDF).
----See DESIGN.md (Viewer Adapter Interface) and TASKS.md (Slice 6).
 
 local config = require("nuxifier.config")
 

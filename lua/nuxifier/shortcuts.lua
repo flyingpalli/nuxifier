@@ -1,5 +1,4 @@
 ---Optional Texifier-style buffer-local editing shortcuts with VimTeX coexistence guards.
----See DESIGN.md (Public Commands and Optional Keymaps) and TASKS.md (Slice 7).
 
 local config = require("nuxifier.config")
 

@@ -1,5 +1,4 @@
 ---Public entrypoint and statusline API for nuxifier.nvim.
----See DESIGN.md (Module Boundaries, Public Commands) and TASKS.md (Slice 2, Slice 7).
 
 local compiler = require("nuxifier.compiler")
 local config = require("nuxifier.config")
@@ -614,14 +613,6 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       local cur_cfg = config.get()
-      if
-        ev.event == "TextChangedI"
-        and cur_cfg.math_preview
-        and cur_cfg.math_preview.defer_full_build_on_unclosed
-        and math_preview.has_unclosed_math_at_cursor(ev.buf)
-      then
-        return
-      end
       live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
       local use_full = (cur_cfg.partial.full_build_on_save == true) or (not partial_on)

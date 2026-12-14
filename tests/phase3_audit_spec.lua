@@ -1010,7 +1010,7 @@ describe("Phase 3 audit regressions: viewer race, shortcuts, inverse search, Vim
       write_lines(main_tex, {
         "\\documentclass{article}",
         "\\begin{document}",
-        "Deterministic body paragraph.",
+        "Deterministic body paragraph. Date: \\today.",
         "\\end{document}",
       })
 
@@ -1057,7 +1057,7 @@ describe("Phase 3 audit regressions: viewer race, shortcuts, inverse search, Vim
         "\\begin{document}",
         "% pure comment line 1",
         "% pure comment line 2",
-        "Deterministic body paragraph.",
+        "Deterministic body paragraph. Date: \\today.",
         "\\end{document}",
       })
 
@@ -1070,6 +1070,26 @@ describe("Phase 3 audit regressions: viewer race, shortcuts, inverse search, Vim
       end, "comment-only deterministic rebuild")
       assert.eq(r3.ok, true)
       assert.eq(r3.pdf_updated, true)
+
+      -- Verify FORCE_SOURCE_DATE is not forced by shadow.build_env and \today renders the real year, not 1970.
+      local env = shadow.build_env(ws)
+      if not vim.env.FORCE_SOURCE_DATE or vim.env.FORCE_SOURCE_DATE == "" then
+        assert.eq(env.FORCE_SOURCE_DATE, nil, "shadow.build_env must not force FORCE_SOURCE_DATE=1")
+      end
+      if vim.fn.executable("pdftotext") == 1 then
+        local txt = vim.system({ "pdftotext", r3.live_pdf, "-" }, { text = true }):wait(5000)
+        assert.eq(txt.code, 0)
+        local cur_year = os.date("%Y")
+        assert.truthy(
+          (txt.stdout or ""):find(cur_year, 1, true) ~= nil,
+          "\\today in live PDF must render current year (" .. cur_year .. "), got: " .. tostring(txt.stdout)
+        )
+        assert.eq(
+          (txt.stdout or ""):find("1970", 1, true),
+          nil,
+          "\\today in live PDF must not be overwritten with 1970"
+        )
+      end
 
       local pdf_after = lua_assert(vim.uv.fs_stat(r3.live_pdf))
       local sync_after = lua_assert(vim.uv.fs_stat(r3.live_synctex))

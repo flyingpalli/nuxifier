@@ -56,6 +56,17 @@ end
 local function check_neovim()
   vim.health.start("nuxifier: Neovim and Lua runtime")
 
+  local uname = vim.uv.os_uname()
+  local sysname = type(uname) == "table" and uname.sysname or "unknown"
+  if sysname == "Linux" then
+    vim.health.ok("Operating system: Linux")
+  else
+    vim.health.warn(
+      "Operating system is " .. tostring(sysname) .. " (nuxifier.nvim targets Linux)",
+      { "Features using /dev/shm, /proc, and Linux TIOCGWINSZ ioctl require Linux" }
+    )
+  end
+
   local version = tostring(vim.version())
   if vim.fn.has("nvim-0.10") == 1 then
     vim.health.ok("Neovim version " .. version .. " (>= 0.10 required)")
@@ -159,7 +170,7 @@ local function check_shadow_storage(cfg)
     vim.health.info("shadow.prefer_shm is false (using fallback cache directory)")
   end
 
-  local shm_dir = cfg.shadow.shm_dir or "/dev/shm/nuxifier-nvim"
+  local shm_dir = cfg.shadow.shm_dir or config.defaults.shadow.shm_dir
   local shm_stat = vim.uv.fs_stat(shm_dir)
   local shm_root = (shm_stat and shm_stat.type == "directory") and shm_dir or (vim.fs.dirname(shm_dir) or "/dev/shm")
   local stat = vim.uv.fs_stat(shm_root)

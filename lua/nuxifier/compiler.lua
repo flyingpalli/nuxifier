@@ -1,5 +1,4 @@
 ---Single-flight async LaTeX compiler queue, process-group cleanup, and atomic PDF staging.
----See DESIGN.md (Single-Flight Job Queue, Atomic PDF Staging) and TASKS.md (Slice 2).
 
 local config = require("nuxifier.config")
 local parser = require("nuxifier.parser")

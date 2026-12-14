@@ -2,7 +2,7 @@
 ---@alias NuxifierBibTool "auto" | "biber" | "bibtex" | "none"
 ---@alias NuxifierPreambleMode "auto" | "mylatexformat" | "off"
 ---@alias NuxifierPartialGranularity "auto" | "frame" | "subsection" | "section" | "chapter"
----@alias NuxifierViewerName "zathura" | "none"
+---@alias NuxifierViewerName "zathura" | "none" | string
 ---@alias NuxifierDbusTool "auto" | "gdbus" | "dbus-send"
 ---@alias NuxifierLogLevel "debug" | "info" | "warn" | "error"
 ---@alias NuxifierMathProtocol "auto" | "x11" | "kitty" | "kitty_unicode" | "iterm2" | "sixel" | "none"
@@ -51,7 +51,7 @@
 ---@class NuxifierViewerConfig
 ---@field name NuxifierViewerName
 ---@field auto_open boolean
----@field focus_on_open boolean
+---@field focus_on_open boolean Forwarded to viewer adapters as opts.focus (Zathura focus follows WM rules)
 ---@field zathura NuxifierZathuraConfig
 
 ---@class NuxifierSynctexConfig
@@ -119,6 +119,15 @@
 
 local M = {}
 
+---@return string
+local function default_shm_dir()
+  local uid = type(vim.uv.getuid) == "function" and vim.uv.getuid() or nil
+  if type(uid) == "number" and uid >= 0 then
+    return "/dev/shm/nuxifier-nvim-" .. tostring(uid)
+  end
+  return "/dev/shm/nuxifier-nvim"
+end
+
 ---@type NuxifierConfig
 M.defaults = {
   auto_start = false,
@@ -165,7 +174,7 @@ M.defaults = {
   },
   shadow = {
     prefer_shm = true,
-    shm_dir = "/dev/shm/nuxifier-nvim",
+    shm_dir = default_shm_dir(),
     fallback_dir = nil,
     min_shm_free_mb = 256,
     cleanup_on_exit = false,
@@ -382,7 +391,22 @@ function M.validate(cfg)
   check(check_type(cfg.partial.import_main_aux, "boolean", "partial.import_main_aux"))
 
   -- viewer
-  check(check_enum(cfg.viewer.name, { "zathura", "none" }, "viewer.name"))
+  if type(cfg.viewer.name) ~= "string" or cfg.viewer.name == "" then
+    check(string.format("viewer.name: expected non-empty string, got %s", type(cfg.viewer.name)))
+  elseif cfg.viewer.name ~= "zathura" and cfg.viewer.name ~= "none" then
+    local viewer_mod = package.loaded["nuxifier.viewer"]
+    local is_registered = type(viewer_mod) == "table"
+      and type(viewer_mod.is_registered) == "function"
+      and viewer_mod.is_registered(cfg.viewer.name)
+    if not is_registered then
+      check(
+        string.format(
+          "viewer.name: invalid value %q (expected 'zathura', 'none', or an adapter registered via nuxifier.viewer.register)",
+          cfg.viewer.name
+        )
+      )
+    end
+  end
   check(check_type(cfg.viewer.auto_open, "boolean", "viewer.auto_open"))
   check(check_type(cfg.viewer.focus_on_open, "boolean", "viewer.focus_on_open"))
   check(check_type(cfg.viewer.zathura, "table", "viewer.zathura"))

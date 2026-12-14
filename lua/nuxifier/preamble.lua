@@ -1,5 +1,4 @@
 ---Preamble analysis, recursive dependency hashing, and .fmt format dumping for pdfLaTeX.
----See DESIGN.md (Preamble Precompilation Strategy) and TASKS.md (Slice 3).
 
 local config = require("nuxifier.config")
 local shadow = require("nuxifier.shadow")
