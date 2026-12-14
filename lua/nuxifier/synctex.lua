@@ -355,7 +355,17 @@ function M.to_shadow_location(ws, loc, build_meta)
   end
   local real_col = math.max(1, math.floor(tonumber(loc.col) or 1))
 
-  if build_meta and build_meta.mode == "partial" then
+  local has_synthetic_override = build_meta
+    and (
+      build_meta.mode == "partial"
+      or (
+        type(build_meta.synthetic_file) == "string"
+        and build_meta.synthetic_file ~= ""
+        and type(build_meta.source_override) == "string"
+        and build_meta.source_override ~= ""
+      )
+    )
+  if has_synthetic_override then
     local norm_override = non_empty_abs(build_meta.source_override)
     local norm_synth = non_empty_abs(build_meta.synthetic_file)
     if not norm_synth and ws and type(ws.src_dir) == "string" and ws.src_dir ~= "" then

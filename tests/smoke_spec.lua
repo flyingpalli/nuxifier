@@ -64,6 +64,7 @@ describe("nuxifier Phase 1 smoke tests", function()
       "NuxifierForwardSync",
       "NuxifierOutline",
       "NuxifierLog",
+      "NuxifierDraftPreviewToggle",
     }
     local cmds = vim.api.nvim_get_commands({})
     for _, name in ipairs(expected_cmds) do
@@ -79,11 +80,14 @@ describe("nuxifier Phase 1 smoke tests", function()
       "nuxifier.preamble",
       "nuxifier.shadow",
       "nuxifier.compiler",
+      "nuxifier.warm_worker",
+      "nuxifier.draft_ipc",
       "nuxifier.partial",
       "nuxifier.synctex",
       "nuxifier.parser",
       "nuxifier.viewer",
       "nuxifier.viewer.zathura",
+      "nuxifier.viewer.sioyek",
       "nuxifier.shortcuts",
       "nuxifier.health",
     }

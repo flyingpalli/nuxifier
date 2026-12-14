@@ -1051,4 +1051,85 @@ describe("Slice 6: SyncTeX translation and viewer adapter", function()
       assert.eq(#open_calls, 0, "viewer must not auto-open when viewer.auto_open is false")
     end)
   end)
+
+  it("provides built-in Sioyek viewer adapter with SyncTeX forward/inverse search and graceful degradation", function()
+    with_clean_env(function()
+      local sioyek, s_err = viewer.get("sioyek")
+      assert.eq(s_err, nil)
+      assert.truthy(sioyek ~= nil and sioyek.name == "sioyek")
+      assert.truthy(vim.tbl_contains(viewer.list(), "sioyek"))
+
+      local cfg = config.setup({
+        viewer = {
+          name = "sioyek",
+          sioyek = { extra_args = { "--shared-database-path", "/tmp/sioyek.db" } },
+        },
+      })
+      assert.eq(cfg.viewer.name, "sioyek")
+
+      -- Placeholder translation for Sioyek --inverse-search (%1 file, %2 line).
+      local z_cmd = synctex.editor_command("/tmp/nvim_sioyek.sock")
+      local adapted = sioyek.adapt_editor_command(z_cmd)
+      assert.truthy(adapted ~= nil)
+      assert.truthy(adapted:find("%1", 1, true) ~= nil, "Sioyek inverse-search must use %1 for file path")
+      assert.truthy(adapted:find("%2", 1, true) ~= nil, "Sioyek inverse-search must use %2 for line number")
+      assert.eq(adapted:find("%{input}", 1, true), nil)
+
+      -- Open, reload, and forward_sync command construction via mocked vim.system.
+      local spawned = {}
+      with_mocks({
+        executable = { sioyek = 1 },
+        env = { DISPLAY = ":0" },
+        system = function(cmd, _opts)
+          table.insert(spawned, cmd)
+          return {
+            wait = function()
+              return { code = 0, stdout = "", stderr = "" }
+            end,
+          }
+        end,
+      }, function()
+        local ok_avail, avail_err = sioyek.is_available()
+        assert.eq(ok_avail, true)
+        assert.eq(avail_err, nil)
+
+        local ok_open, open_err = sioyek.open("/tmp/live/main.pdf", {
+          focus = false,
+          editor_cmd = z_cmd,
+        })
+        assert.eq(ok_open, true, tostring(open_err))
+        assert.eq(spawned[1][1], "sioyek")
+        assert.eq(spawned[1][2], "--reuse-window")
+        assert.eq(spawned[1][3], "--nofocus")
+        assert.truthy(vim.tbl_contains(spawned[1], "--shared-database-path"))
+        assert.truthy(vim.tbl_contains(spawned[1], "--inverse-search"))
+        assert.eq(spawned[1][#spawned[1]], "/tmp/live/main.pdf")
+
+        local ok_rel = sioyek.reload("/tmp/live/main.pdf")
+        assert.eq(ok_rel, true)
+        assert.eq(spawned[2][1], "sioyek")
+        assert.truthy(vim.tbl_contains(spawned[2], "reload"))
+
+        local ok_fwd = sioyek.forward_sync("/tmp/live/main.pdf", "/tmp/src/main.tex", 42, 3)
+        assert.eq(ok_fwd, true)
+        assert.eq(spawned[3][1], "sioyek")
+        assert.truthy(vim.tbl_contains(spawned[3], "--forward-search-file"))
+        assert.truthy(vim.tbl_contains(spawned[3], "/tmp/src/main.tex"))
+        assert.truthy(vim.tbl_contains(spawned[3], "--forward-search-line"))
+        assert.truthy(vim.tbl_contains(spawned[3], "42"))
+      end)
+
+      -- Graceful degradation when sioyek binary or display is missing.
+      with_mocks({ executable = { sioyek = 0 }, env = { DISPLAY = ":0" } }, function()
+        local ok_a, err_a = sioyek.is_available()
+        assert.eq(ok_a, false)
+        assert.match(err_a, "sioyek")
+      end)
+      with_mocks({ executable = { sioyek = 1 }, env = { DISPLAY = "", WAYLAND_DISPLAY = "" } }, function()
+        local ok_d, err_d = sioyek.is_available()
+        assert.eq(ok_d, false)
+        assert.match(err_d, "display")
+      end)
+    end)
+  end)
 end)

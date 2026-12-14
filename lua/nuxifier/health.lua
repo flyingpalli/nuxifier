@@ -9,7 +9,7 @@ local M = {}
 ---@param timeout_ms integer | nil
 ---@return boolean ok
 ---@return string output
-local function run_probe(cmd, timeout_ms)
+local function run_probe_full(cmd, timeout_ms)
   local ok, obj = pcall(function()
     return vim.system(cmd, { text = true }):wait(timeout_ms or 3000)
   end)
@@ -17,8 +17,17 @@ local function run_probe(cmd, timeout_ms)
     return false, ""
   end
   local out = (obj.stdout and obj.stdout ~= "" and obj.stdout) or (obj.stderr or "")
+  return obj.code == 0, out
+end
+
+---@param cmd string[]
+---@param timeout_ms integer | nil
+---@return boolean ok
+---@return string output
+local function run_probe(cmd, timeout_ms)
+  local ok, out = run_probe_full(cmd, timeout_ms)
   local first_line = vim.split(out, "\n", { plain = true })[1] or ""
-  return obj.code == 0, vim.trim(first_line)
+  return ok, vim.trim(first_line)
 end
 
 ---@param bin string
@@ -121,7 +130,25 @@ local function check_viewer_and_ipc(cfg)
 
   vim.health.info("Configured viewer: " .. cfg.viewer.name)
   if cfg.viewer.name == "zathura" then
-    check_binary("zathura", "Zathura", "warn", { "--version" }, "Install zathura and zathura-pdf-poppler")
+    local found_zathura = check_binary(
+      "zathura",
+      "Zathura",
+      "warn",
+      { "--version" },
+      "Install zathura and zathura-pdf-mupdf (or zathura-pdf-poppler)"
+    )
+    if found_zathura then
+      local ok_zv, zv_out = run_probe_full({ "zathura", "--version" })
+      if ok_zv and zv_out ~= "" then
+        if zv_out:find("pdf%-mupdf") then
+          vim.health.ok("Zathura PDF backend: pdf-mupdf (fast MuPDF renderer)")
+        elseif zv_out:find("pdf%-poppler") then
+          vim.health.info(
+            "Zathura PDF backend: pdf-poppler (for 3-6x faster live page redraws, consider installing zathura-pdf-mupdf or setting viewer.name = 'sioyek')"
+          )
+        end
+      end
+    end
 
     local has_gdbus = vim.fn.exepath("gdbus") ~= ""
     local has_dbus_send = vim.fn.exepath("dbus-send") ~= ""
@@ -149,6 +176,20 @@ local function check_viewer_and_ipc(cfg)
       vim.health.ok("D-Bus session bus active")
     else
       vim.health.info("DBUS_SESSION_BUS_ADDRESS not set (Zathura duplicate-window check requires D-Bus)")
+    end
+  elseif cfg.viewer.name == "sioyek" then
+    check_binary(
+      "sioyek",
+      "Sioyek",
+      "warn",
+      { "--version" },
+      "Install sioyek for GPU-accelerated MuPDF rendering with native SyncTeX"
+    )
+    local display = vim.env.DISPLAY or vim.env.WAYLAND_DISPLAY
+    if type(display) == "string" and display ~= "" then
+      vim.health.ok("Graphical display session detected: " .. display)
+    else
+      vim.health.info("No DISPLAY or WAYLAND_DISPLAY set (expected in headless sessions)")
     end
   elseif cfg.viewer.name == "none" then
     vim.health.info("Viewer integration disabled by config")
@@ -219,16 +260,32 @@ local function check_plugin_state(cfg)
 
   vim.health.info(
     string.format(
-      "Engine=%s, Preamble=%s (%s), Partial=%s, CompileInInsert=%s, Debounce=%dms (max=%dms), CancelOnEdit=%s, Shortcuts=%s",
+      "Engine=%s, Preamble=%s (%s, optimistic=%s), Partial=%s (auto_in_insert=%s/%s), CompileInInsert=%s, SmartDebounce=%s (%dms/%dms, max=%dms), CancelOnEdit=%s, DoubleBuffer=%s, Shortcuts=%s",
       cfg.compiler.engine,
       tostring(cfg.preamble.enabled),
       cfg.preamble.mode,
+      tostring(cfg.preamble.optimistic_dump),
       tostring(cfg.partial.enabled),
+      tostring(cfg.partial.auto_in_insert),
+      tostring(cfg.partial.insert_granularity),
       tostring(cfg.compile_in_insert),
+      tostring(cfg.smart_debounce),
+      cfg.debounce_boundary_ms,
       cfg.debounce_ms,
       cfg.max_debounce_ms,
       tostring(cfg.compiler.cancel_on_edit),
+      tostring(cfg.compiler.double_buffer_build),
       tostring(cfg.shortcuts.enabled)
+    )
+  )
+  vim.health.info(
+    string.format(
+      "FastDraft: UncompressedPDF=%s, DraftSyncTeX=%s, DraftNoFiles=%s, WarmWorker=%s, DraftIPC=%s",
+      tostring(cfg.compiler.draft_uncompressed_pdf),
+      tostring(cfg.compiler.draft_synctex),
+      tostring(cfg.compiler.draft_nofiles),
+      tostring(cfg.warm_worker and cfg.warm_worker.enabled),
+      tostring(cfg.draft_ipc and cfg.draft_ipc.enabled)
     )
   )
 

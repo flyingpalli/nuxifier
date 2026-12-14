@@ -166,7 +166,7 @@ describe("Slice 3: preamble analysis, dependency hashing, .fmt dumping, and pois
       local buf_main = make_buf(main_tex, orig_lines, false)
       table.insert(ctx.bufs, buf_main)
 
-      local cfg = nuxifier.setup({})
+      local cfg = nuxifier.setup({ preamble = { mode = "auto" } })
       local project = lua_assert(root.detect(buf_main, cfg))
 
       -- 1. Default quarantine mode splits immediately before \usepackage{tikz} (line 9), keeping \input{macros} (line 8).
@@ -285,7 +285,7 @@ describe("Slice 3: preamble analysis, dependency hashing, .fmt dumping, and pois
       table.insert(ctx.bufs, buf_main)
       table.insert(ctx.bufs, buf_macros)
 
-      local cfg = nuxifier.setup({})
+      local cfg = nuxifier.setup({ preamble = { mode = "auto" } })
       local project = lua_assert(root.detect(buf_main, cfg))
 
       local plan_base = preamble.analyze(project, main_lines, cfg)
@@ -453,6 +453,7 @@ describe("Slice 3: preamble analysis, dependency hashing, .fmt dumping, and pois
         shadow = { prefer_shm = true },
         preamble = { enabled = true, mode = "auto" },
         compiler = { max_reruns = 3, bib_tool = "auto" },
+        warm_worker = { enabled = false },
       })
       local project = lua_assert(root.detect(buf_main, cfg))
       local ws = lua_assert(shadow.ensure(project, cfg))
@@ -881,6 +882,99 @@ describe("Slice 3: preamble analysis, dependency hashing, .fmt dumping, and pois
           res_corrupt.duration_ms,
           qs_after.last_result.duration_ms,
           rebuilt_stat.size
+        )
+      )
+      io.stdout:flush()
+    end)
+  end)
+
+  it("defaults to smart preamble mode, dumps full preamble via mylatexformat, and caches across full and edit builds", function()
+    assert.eq(vim.fn.executable("pdftex"), 1, "pdftex must be installed")
+    assert.eq(vim.fn.executable("pdflatex"), 1, "pdflatex must be installed")
+    assert.eq(vim.fn.executable("biber"), 1, "biber must be installed")
+    assert.eq(vim.fn.executable("pdftotext"), 1, "pdftotext must be installed")
+
+    with_clean_preamble_env(function(ctx)
+      local tmp_dir = vim.fn.tempname()
+      table.insert(ctx.tmp_dirs, tmp_dir)
+      local proj_dir = vim.fs.joinpath(tmp_dir, "smart_sample")
+      copy_tree(FIXTURE_DIR, proj_dir)
+      local main_tex = vim.fs.joinpath(proj_dir, "main.tex")
+      local main_lines = read_lines(main_tex)
+      local buf_main = load_disk_buf(main_tex)
+      table.insert(ctx.bufs, buf_main)
+
+      local cfg = nuxifier.setup({
+        shadow = { prefer_shm = true },
+        compiler = { max_reruns = 3, bib_tool = "auto", sync_pdf_to_root = false },
+      })
+      assert.eq(cfg.preamble.mode, "smart", "default preamble.mode should be smart")
+      assert.eq(cfg.preamble.optimistic_dump, true, "default preamble.optimistic_dump should be true")
+
+      local project = lua_assert(root.detect(buf_main, cfg))
+      local ws = lua_assert(shadow.ensure(project, cfg))
+      table.insert(ctx.workspaces, ws)
+
+      local plan = preamble.analyze(project, main_lines, cfg)
+      assert.eq(plan.supported, true)
+      assert.eq(plan.strategy, "mylatexformat")
+      assert.eq(plan.split_line, 18, "smart mode without marker should plan full preamble dump")
+      assert.eq(plan.optimistic_split_line, 11, "optimistic fallback should keep tikz and stop before biblatex")
+      assert.eq(plan.conservative_split_line, 9, "conservative fallback should stop before tikz")
+
+      -- Explicit % !nuxifier-endofdump marker still forces native prefix-split strategy in smart mode.
+      local marked = vim.deepcopy(main_lines)
+      table.insert(marked, 11, "% !nuxifier-endofdump")
+      local plan_marked = preamble.analyze(project, marked, cfg)
+      assert.eq(plan_marked.supported, true)
+      assert.eq(plan_marked.strategy, "native")
+      assert.eq(plan_marked.split_line, 12)
+
+      -- Full build + biber + cached edit build using smart mode on sample_project.
+      local r_full = nil
+      compiler.run_now(project, {
+        mode = "full",
+        trigger = "manual",
+        bufnr = buf_main,
+        sync_to_root = false,
+      }, function(r)
+        r_full = r
+      end)
+      wait_until(30000, function()
+        return r_full ~= nil
+      end, "smart mode initial full build should complete")
+      assert.eq(r_full.ok, true)
+      assert.eq(r_full.used_fmt, true)
+
+      local txt1 = extract_pdf_text(r_full.live_pdf)
+      assert.truthy(txt1:find("Theorem 2.1", 1, true) ~= nil)
+      assert.truthy(txt1:find("[Knu84]", 1, true) ~= nil)
+      assert.eq(txt1:find("??", 1, true), nil)
+
+      local r_edit = nil
+      compiler.run_now(project, {
+        mode = "full",
+        trigger = "edit",
+        bufnr = buf_main,
+        sync_to_root = false,
+      }, function(r)
+        r_edit = r
+      end)
+      wait_until(30000, function()
+        return r_edit ~= nil
+      end, "smart mode cached edit build should complete")
+      assert.eq(r_edit.ok, true)
+      assert.eq(r_edit.used_fmt, true)
+      assert.eq(compiler.get_state(project.project_hash).preamble_dumps, 1, "smart mode cached edit must not re-dump")
+      local txt2 = extract_pdf_text(r_edit.live_pdf)
+      assert.truthy(txt2:find("[Knu84]", 1, true) ~= nil)
+      assert.eq(txt2:find("??", 1, true), nil)
+
+      io.stdout:write(
+        string.format(
+          "    [INFO] smart preamble mode: cold_full=%.1f ms, cached_edit=%.1f ms\n",
+          r_full.duration_ms,
+          r_edit.duration_ms
         )
       )
       io.stdout:flush()

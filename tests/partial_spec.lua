@@ -313,7 +313,7 @@ describe("Slice 5: partial-document fast path", function()
       local buf_main = make_buf(main_path, main_lines, false)
       table.insert(ctx.bufs, buf_main)
 
-      local cfg = nuxifier.setup({})
+      local cfg = nuxifier.setup({ preamble = { mode = "auto" } })
       local project = lua_assert(root.detect(buf_main, cfg))
       local plan = preamble.analyze(project, main_lines, cfg)
       assert.eq(plan.supported, true)
@@ -371,6 +371,17 @@ describe("Slice 5: partial-document fast path", function()
           pre = padded_preamble,
           slice = slice_summary,
           opts = { main_aux_path = mock_aux, use_nofiles = true, padded_preamble = true },
+        },
+        {
+          name = "mylatexformat endofdump + uncompressed + nofiles + aux (subfile)",
+          pre = {},
+          slice = slice_sub,
+          opts = {
+            main_aux_path = mock_aux,
+            use_nofiles = true,
+            use_endofdump = true,
+            uncompressed_pdf = true,
+          },
         },
       }
 
@@ -443,6 +454,7 @@ describe("Slice 5: partial-document fast path", function()
         compiler = { max_reruns = 3, bib_tool = "auto", sync_pdf_to_root = false },
         preamble = { enabled = true, mode = "auto" },
         partial = { enabled = false, granularity = "auto", import_main_aux = true },
+        warm_worker = { enabled = false },
       })
 
       local project, det_err = root.detect(buf_analysis, cfg)
@@ -544,7 +556,7 @@ describe("Slice 5: partial-document fast path", function()
       assert.eq(partial_res.pdf_updated, true)
       assert.eq(partial_res.exit_code, 0)
       assert.eq(partial_res.live_pdf, vim.fs.joinpath(ws.live_dir, "main.pdf"))
-      assert.eq(partial_res.live_synctex, vim.fs.joinpath(ws.live_dir, "main.synctex.gz"))
+      assert.eq(partial_res.live_synctex, vim.fs.joinpath(ws.live_dir, "main.synctex"))
       assert.eq(partial_res.log_path, vim.fs.joinpath(ws.build_dir, "partial.log"))
       assert.eq(partial_res.source_override, analysis_path)
 
@@ -560,7 +572,8 @@ describe("Slice 5: partial-document fast path", function()
       assert.eq(qstate.last_sync_meta.synthetic_file, vim.fs.normalize(vim.fs.joinpath(ws.src_dir, "partial_main.tex")))
 
       -- Verify -jobname=partial isolation and \nofiles protection on main.aux.
-      assert.truthy(vim.uv.fs_stat(vim.fs.joinpath(ws.build_dir, "partial.pdf")) ~= nil, "build/partial.pdf must exist")
+      assert.truthy(vim.uv.fs_stat(vim.fs.joinpath(ws.build_dir, "partial.log")) ~= nil, "build/partial.log must exist")
+      assert.truthy(vim.uv.fs_stat(partial_res.live_pdf) ~= nil, "live/main.pdf must exist after zero-copy swap")
       assert.eq(vim.uv.fs_stat(vim.fs.joinpath(ws.build_dir, "partial.aux")), nil, "\\nofiles must skip partial.aux")
       local main_aux_after = read_all(main_aux_path)
       assert.eq(main_aux_after, main_aux_before, "main.aux must remain byte-for-byte unchanged after partial build")
@@ -691,6 +704,7 @@ describe("Slice 5: partial-document fast path", function()
         compiler = { max_reruns = 2, bib_tool = "auto", sync_pdf_to_root = false },
         preamble = { enabled = true, mode = "auto" },
         partial = { enabled = true, granularity = "auto", import_main_aux = true },
+        warm_worker = { enabled = false },
       })
 
       local project = lua_assert(root.detect(buf_analysis, cfg))
@@ -818,6 +832,199 @@ describe("Slice 5: partial-document fast path", function()
       -- Restore main_buf and confirm clean partial build clears diagnostics.
       vim.api.nvim_buf_set_lines(buf_main, 0, -1, false, orig_main)
       vim.bo[buf_main].modified = false
+    end)
+  end)
+
+  it("uses mylatexformat .fmt on partial builds in smart mode while preserving main.aux and resolving refs/cites", function()
+    assert.eq(vim.fn.executable("pdflatex"), 1, "pdflatex must be installed")
+    assert.eq(vim.fn.executable("biber"), 1, "biber must be installed")
+    assert.eq(vim.fn.executable("pdftotext"), 1, "pdftotext must be installed")
+
+    with_clean_env(function(ctx)
+      local tmp_dir = vim.fn.tempname()
+      table.insert(ctx.tmp_dirs, tmp_dir)
+      copy_tree(FIXTURE_DIR, tmp_dir)
+
+      local main_path = vim.fs.normalize(vim.fs.joinpath(tmp_dir, "main.tex"))
+      local analysis_path = vim.fs.normalize(vim.fs.joinpath(tmp_dir, "sections", "analysis.tex"))
+
+      local buf_main = load_disk_buf(main_path)
+      local buf_analysis = load_disk_buf(analysis_path)
+      table.insert(ctx.bufs, buf_main)
+      table.insert(ctx.bufs, buf_analysis)
+
+      local cfg = nuxifier.setup({
+        shadow = { prefer_shm = true },
+        preamble = { enabled = true, mode = "smart" },
+        compiler = { max_reruns = 3, bib_tool = "auto", sync_pdf_to_root = false },
+        partial = { enabled = false, granularity = "auto", import_main_aux = true },
+      })
+      local project = lua_assert(root.detect(buf_analysis, cfg))
+      local ws = lua_assert(shadow.ensure(project, cfg))
+      table.insert(ctx.workspaces, ws)
+
+      -- Initial full build to generate main.aux, main.bbl, and smart mylatexformat .fmt.
+      local r_full = nil
+      compiler.run_now(project, {
+        mode = "full",
+        trigger = "manual",
+        bufnr = buf_main,
+        sync_to_root = false,
+      }, function(r)
+        r_full = r
+      end)
+      wait_until(30000, function()
+        return r_full ~= nil
+      end, "smart full build should complete")
+      assert.eq(r_full.ok, true)
+      assert.eq(r_full.used_fmt, true)
+
+      local main_aux_path = vim.fs.joinpath(ws.build_dir, "main.aux")
+      local main_aux_before = read_all(main_aux_path)
+
+      -- Run partial build on sections/analysis.tex subsection using the smart mylatexformat .fmt.
+      local r_partial = nil
+      compiler.run_now(project, {
+        mode = "partial",
+        trigger = "edit",
+        bufnr = buf_analysis,
+        cursor_line = 20,
+        sync_to_root = false,
+      }, function(r)
+        r_partial = r
+      end)
+      wait_until(30000, function()
+        return r_partial ~= nil
+      end, "smart partial build should complete")
+
+      assert.eq(r_partial.ok, true)
+      assert.eq(r_partial.mode, "partial")
+      assert.eq(r_partial.used_fmt, true, "smart partial build must reuse mylatexformat .fmt")
+      assert.eq(r_partial.pdf_updated, true)
+      assert.eq(read_all(main_aux_path), main_aux_before, "main.aux must remain untouched by partial build")
+      assert.eq(vim.uv.fs_stat(vim.fs.joinpath(ws.build_dir, "partial.aux")), nil, "partial.aux must not be written")
+
+      local txt = extract_pdf_text(r_partial.live_pdf)
+      assert.truthy(txt:find("Pipeline Diagram", 1, true) ~= nil)
+      assert.truthy(txt:find("[Knu84]", 1, true) ~= nil, "biblatex citation must resolve in smart partial build")
+      assert.eq(txt:find("??", 1, true), nil, "no unresolved ?? references in smart partial build")
+
+      io.stdout:write(
+        string.format(
+          "    [INFO] smart mylatexformat partial: full=%.1f ms, partial=%.1f ms\n",
+          r_full.duration_ms,
+          r_partial.duration_ms
+        )
+      )
+      io.stdout:flush()
+    end)
+  end)
+
+  it("extracts balanced paragraph and viewport slices, preserves section counters, and scans 2050-line documents fast", function()
+    with_clean_env(function(ctx)
+      local source_file = "/tmp/nuxifier_viewport_unit_doc.tex"
+      local doc = {
+        "\\documentclass{article}", -- 1
+        "\\usepackage{amsmath}", -- 2
+        "\\begin{document}", -- 3
+        "\\section{Intro}", -- 4
+        "First paragraph line 1.", -- 5
+        "First paragraph line 2.", -- 6
+        "", -- 7
+        "\\section*{Unnumbered}", -- 8
+        "Unnumbered note.", -- 9
+        "", -- 10
+        "\\section{Main Results}", -- 11
+        "Before proof.", -- 12
+        "", -- 13
+        "\\begin{proof}", -- 14
+        "Line inside proof.", -- 15
+        "\\[", -- 16
+        "  a^2 + b^2 = c^2", -- 17
+        "\\]", -- 18
+        "End of proof.", -- 19
+        "\\end{proof}", -- 20
+        "", -- 21
+        "After proof paragraph.", -- 22
+        "\\end{document}", -- 23
+      }
+
+      -- Paragraph inside proof + display math must expand to cover the entire \begin{proof}...\end{proof} block.
+      local para = partial.find_enclosing_unit(doc, 17, source_file, "paragraph")
+      assert.truthy(para ~= nil, "paragraph slice must resolve")
+      assert.eq(para.kind, "paragraph")
+      assert.eq(para.start_line, 14, "must balance opening \\begin{proof}")
+      assert.eq(para.end_line, 20, "must balance closing \\end{proof}")
+      assert.truthy(
+        para.counter_setup_line and para.counter_setup_line:find("\\setcounter{section}{2}", 1, true) ~= nil,
+        "must count 2 unstarred sections before line 14 (skipping \\section*)"
+      )
+
+      -- Line offset round-trip must stay exact even with counter_setup_line emitted.
+      local pre = partial.extract_preamble(doc)
+      local built = partial.build_document(pre, para, { use_nofiles = true })
+      for k = 1, #para.lines do
+        local real_line = para.start_line + k - 1
+        local partial_line = real_line + built.line_offset
+        assert.eq(built.lines[partial_line], para.lines[k], "line_offset round-trip failed for paragraph slice")
+      end
+
+      -- Viewport slicing with tight margin straddling line 16 must also expand to include lines 14..20.
+      local vp = partial.find_enclosing_unit(doc, 16, source_file, "viewport", {
+        view_top = 15,
+        view_bottom = 17,
+        margin_lines = 1,
+      })
+      assert.truthy(vp ~= nil, "viewport slice must resolve")
+      assert.eq(vp.kind, "viewport")
+      assert.eq(vp.start_line, 14, "viewport must expand to balance \\begin{proof}")
+      assert.eq(vp.end_line, 20, "viewport must expand to balance \\end{proof}")
+
+      -- Benchmark fast scanner on a 2050-line LaTeX document (cold scan + changedtick cache hit).
+      local big = {
+        "\\documentclass{article}",
+        "\\usepackage{amsmath}",
+        "\\begin{document}",
+      }
+      for sec = 1, 20 do
+        table.insert(big, string.format("\\section{Section %d}", sec))
+        for p = 1, 100 do
+          table.insert(big, string.format("Paragraph %d.%d with math $\\alpha_{%d} + \\beta_{%d} = 1$.", sec, p, sec, p))
+        end
+      end
+      table.insert(big, "\\end{document}")
+
+      local big_buf = make_buf("/tmp/nuxifier_big_scan.tex", big, false)
+      table.insert(ctx.bufs, big_buf)
+
+      local t0 = vim.uv.hrtime()
+      local s_cold = partial.find_enclosing_unit(big, 1500, "/tmp/nuxifier_big_scan.tex", "viewport", {
+        bufnr = big_buf,
+        view_top = 1485,
+        view_bottom = 1515,
+        margin_lines = 25,
+      })
+      local cold_ms = (vim.uv.hrtime() - t0) / 1e6
+
+      local t1 = vim.uv.hrtime()
+      local s_cached = partial.find_enclosing_unit(big, 1500, "/tmp/nuxifier_big_scan.tex", "viewport", {
+        bufnr = big_buf,
+        view_top = 1485,
+        view_bottom = 1515,
+        margin_lines = 25,
+      })
+      local cached_ms = (vim.uv.hrtime() - t1) / 1e6
+
+      assert.truthy(s_cold ~= nil and s_cached ~= nil)
+      assert.eq(s_cold.start_line, s_cached.start_line)
+      assert.eq(s_cold.end_line, s_cached.end_line)
+      assert.truthy(cold_ms < 5.0, string.format("expected cold 2050-line scan < 5 ms, got %.2f ms", cold_ms))
+      assert.truthy(cached_ms < 2.0, string.format("expected cached 2050-line scan < 2 ms, got %.2f ms", cached_ms))
+
+      io.stdout:write(
+        string.format("    [INFO] 2050-line partial scan: cold=%.3f ms, cached=%.3f ms\n", cold_ms, cached_ms)
+      )
+      io.stdout:flush()
     end)
   end)
 end)

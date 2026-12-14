@@ -6,21 +6,28 @@ local partial = require("nuxifier.partial")
 local preamble = require("nuxifier.preamble")
 local root = require("nuxifier.root")
 local shadow = require("nuxifier.shadow")
+local warm_worker = require("nuxifier.warm_worker")
 
 ---@class NuxifierBuildRequest
 ---@field mode "full" | "partial"
+---@field granularity NuxifierPartialGranularity | nil
+---@field view_top integer | nil
+---@field view_bottom integer | nil
 ---@field rebuild_preamble boolean | nil
 ---@field sync_to_root boolean | nil
 ---@field fast_initial boolean | nil
 ---@field bufnr integer | nil
 ---@field cursor_line integer | nil
 ---@field trigger "edit" | "save" | "manual"
+---@field delay_ms integer | nil
+---@field in_insert boolean | nil
 
 ---@class NuxifierBuildResult
 ---@field ok boolean
 ---@field mode "full" | "partial"
 ---@field engine NuxifierResolvedEngine
 ---@field used_fmt boolean
+---@field used_warm_worker boolean | nil
 ---@field pdf_updated boolean
 ---@field live_pdf string | nil
 ---@field live_synctex string | nil
@@ -228,14 +235,63 @@ local function make_temp_path(target_path)
   return vim.fs.joinpath(dir, string.format(".%s.nuxifier.tmp.%d.%d", base, vim.fn.getpid(), tmp_seq))
 end
 
+---Derive matching `.synctex.gz` and uncompressed `.synctex` paths for a `.pdf` path.
+---@param pdf_path string
+---@return string | nil gz_path
+---@return string | nil raw_path
+local function synctex_variants_for(pdf_path)
+  if type(pdf_path) == "string" and pdf_path:lower():sub(-4) == ".pdf" then
+    local base = pdf_path:sub(1, -5)
+    return base .. ".synctex.gz", base .. ".synctex"
+  end
+  return nil, nil
+end
+
 ---Derive matching `.synctex.gz` path for a `.pdf` path, if applicable.
 ---@param pdf_path string
 ---@return string | nil
 local function synctex_path_for(pdf_path)
-  if type(pdf_path) == "string" and pdf_path:lower():sub(-4) == ".pdf" then
-    return pdf_path:sub(1, -5) .. ".synctex.gz"
+  local gz_path = synctex_variants_for(pdf_path)
+  return gz_path
+end
+
+---Locate an existing non-empty SyncTeX companion file (`.synctex` or `.synctex.gz`) for `pdf_path`.
+---@param pdf_path string | nil
+---@param prefer_ext ".synctex" | ".synctex.gz" | nil
+---@return string | nil path
+---@return ".synctex" | ".synctex.gz" | nil ext
+local function find_existing_synctex(pdf_path, prefer_ext)
+  if type(pdf_path) ~= "string" or pdf_path == "" then
+    return nil, nil
   end
-  return nil
+  local gz_path, raw_path = synctex_variants_for(pdf_path)
+  if not gz_path or not raw_path then
+    return nil, nil
+  end
+  local order
+  if prefer_ext == ".synctex" then
+    order = { { raw_path, ".synctex" }, { gz_path, ".synctex.gz" } }
+  else
+    order = { { gz_path, ".synctex.gz" }, { raw_path, ".synctex" } }
+  end
+  for _, item in ipairs(order) do
+    local st = vim.uv.fs_stat(item[1])
+    if st and st.type == "file" and st.size > 0 then
+      return item[1], item[2]
+    end
+  end
+  return nil, nil
+end
+
+---Remove the stale alternate SyncTeX file extension in `live_dir` after swapping `active_ext`.
+---@param live_pdf string
+---@param active_ext ".synctex" | ".synctex.gz"
+local function unlink_stale_synctex_sibling(live_pdf, active_ext)
+  local gz_path, raw_path = synctex_variants_for(live_pdf)
+  local stale = (active_ext == ".synctex") and gz_path or raw_path
+  if stale and vim.uv.fs_stat(stale) ~= nil then
+    pcall(vim.uv.fs_unlink, stale)
+  end
 end
 
 ---Check whether header/tail bytes satisfy PDF header and trailer invariants.
@@ -639,13 +695,17 @@ local function files_equal_async(path_a, path_b, cb)
   end)
 end
 
----Asynchronously validate build_pdf and atomically swap live_pdf, paired synctex.gz, and optional root_pdf.
+---Asynchronously validate build_pdf and atomically swap live_pdf, paired synctex, and optional root_pdf.
 ---@param build_pdf string
 ---@param live_pdf string
 ---@param root_pdf string | nil
 ---@param cb fun(ok: boolean, err: string | nil)
 ---@param is_cancelled (fun(): boolean) | nil
-local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb, is_cancelled)
+---@param opts { zero_copy?: boolean, prefer_synctex?: ".synctex" | ".synctex.gz" | nil } | nil
+local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb, is_cancelled, opts)
+  local swap_opts = opts or {}
+  local use_zero_copy = (swap_opts.zero_copy == true) and (type(root_pdf) ~= "string" or root_pdf == "")
+
   validate_pdf_async(build_pdf, function(ok_val, val_err)
     if not ok_val then
       cb(false, val_err)
@@ -668,9 +728,97 @@ local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb, is_ca
       return
     end
 
+    local build_synctex, build_sync_ext = find_existing_synctex(build_pdf, swap_opts.prefer_synctex)
+    local live_gz, live_raw = synctex_variants_for(live_pdf)
+    local live_synctex = (build_sync_ext == ".synctex") and live_raw or live_gz
+
+    -- Fast zero-copy path on same filesystem (/dev/shm) for live edit builds.
+    if use_zero_copy then
+      local function swap_pdf_direct()
+        if is_cancelled and is_cancelled() then
+          cb(false, "cancelled")
+          return
+        end
+
+        local function do_rename()
+          vim.uv.fs_rename(build_pdf, live_pdf, function(ren_err, _, ren_name)
+            if not ren_err then
+              vim.schedule(function()
+                cb(true, nil)
+              end)
+              return
+            end
+            if ren_name == "EXDEV" then
+              vim.schedule(function()
+                atomic_copy_rename_async(build_pdf, live_pdf, cb)
+              end)
+              return
+            end
+            vim.schedule(function()
+              cb(false, "failed to rename " .. build_pdf .. " -> " .. live_pdf .. ": " .. tostring(ren_err))
+            end)
+          end)
+        end
+
+        local st_b = vim.uv.fs_stat(build_pdf)
+        local st_l = vim.uv.fs_stat(live_pdf)
+        if st_b and st_l and st_l.type == "file" and st_b.size == st_l.size then
+          files_equal_async(build_pdf, live_pdf, function(same_live)
+            if is_cancelled and is_cancelled() then
+              cb(false, "cancelled")
+              return
+            end
+            if same_live then
+              vim.uv.fs_unlink(build_pdf, function()
+                vim.schedule(function()
+                  cb(true, nil)
+                end)
+              end)
+              return
+            end
+            do_rename()
+          end)
+          return
+        end
+        do_rename()
+      end
+
+      if not build_synctex or not live_synctex or not build_sync_ext then
+        swap_pdf_direct()
+        return
+      end
+
+      vim.uv.fs_rename(build_synctex, live_synctex, function(sren_err, _, sren_name)
+        if is_cancelled and is_cancelled() then
+          vim.schedule(function()
+            cb(false, "cancelled")
+          end)
+          return
+        end
+        if not sren_err then
+          unlink_stale_synctex_sibling(live_pdf, build_sync_ext)
+          vim.schedule(swap_pdf_direct)
+          return
+        end
+        if sren_name == "EXDEV" then
+          vim.schedule(function()
+            atomic_copy_rename_async(build_synctex, live_synctex, function(sync_ok, sync_err)
+              if not sync_ok then
+                cb(false, sync_err)
+                return
+              end
+              unlink_stale_synctex_sibling(live_pdf, build_sync_ext)
+              swap_pdf_direct()
+            end)
+          end)
+          return
+        end
+        vim.schedule(swap_pdf_direct)
+      end)
+      return
+    end
+
     local tmp_pdf = make_temp_path(live_pdf)
-    local build_synctex = synctex_path_for(build_pdf)
-    local live_synctex = synctex_path_for(live_pdf)
 
     local function abort_if_cancelled()
       if is_cancelled and is_cancelled() then
@@ -745,35 +893,26 @@ local function stage_and_swap_pdf_async(build_pdf, live_pdf, root_pdf, cb, is_ca
         return
       end
 
-      if not build_synctex or not live_synctex then
+      if not build_synctex or not live_synctex or not build_sync_ext then
         swap_pdf_then_root()
         return
       end
 
-      vim.uv.fs_stat(build_synctex, function(st_err, st)
+      vim.schedule(function()
         if abort_if_cancelled() then
           return
         end
-        if st_err or not st or st.type ~= "file" or st.size <= 0 then
-          swap_pdf_then_root()
-          return
-        end
-
-        vim.schedule(function()
-          if abort_if_cancelled() then
+        atomic_copy_rename_async(build_synctex, live_synctex, function(sync_ok, sync_err)
+          if not sync_ok then
+            vim.uv.fs_unlink(tmp_pdf, function()
+              vim.schedule(function()
+                cb(false, sync_err)
+              end)
+            end)
             return
           end
-          atomic_copy_rename_async(build_synctex, live_synctex, function(sync_ok, sync_err)
-            if not sync_ok then
-              vim.uv.fs_unlink(tmp_pdf, function()
-                vim.schedule(function()
-                  cb(false, sync_err)
-                end)
-              end)
-              return
-            end
-            swap_pdf_then_root()
-          end)
+          unlink_stale_synctex_sibling(live_pdf, build_sync_ext)
+          swap_pdf_then_root()
         end)
       end)
     end)
@@ -870,12 +1009,17 @@ local function normalize_request(req)
   local trigger = TRIGGER_PRIORITY[src.trigger] and src.trigger or "manual"
   return {
     mode = mode,
+    granularity = type(src.granularity) == "string" and src.granularity or nil,
+    view_top = (type(src.view_top) == "number" and src.view_top >= 1) and math.floor(src.view_top) or nil,
+    view_bottom = (type(src.view_bottom) == "number" and src.view_bottom >= 1) and math.floor(src.view_bottom) or nil,
     rebuild_preamble = src.rebuild_preamble == true,
     sync_to_root = src.sync_to_root == true,
     fast_initial = src.fast_initial == true,
     bufnr = src.bufnr,
     cursor_line = src.cursor_line,
     trigger = trigger,
+    delay_ms = (type(src.delay_ms) == "number" and src.delay_ms >= 0) and src.delay_ms or nil,
+    in_insert = src.in_insert == true,
   }
 end
 
@@ -897,15 +1041,63 @@ local function coalesce_requests(existing, incoming)
     cursor_line = existing.cursor_line
   end
 
+  local delay_ms = norm_in.delay_ms
+  if delay_ms == nil then
+    delay_ms = existing.delay_ms
+  elseif existing.delay_ms ~= nil then
+    delay_ms = math.min(delay_ms, existing.delay_ms)
+  end
+
   return {
     mode = mode,
+    granularity = norm_in.granularity or existing.granularity,
+    view_top = norm_in.view_top or existing.view_top,
+    view_bottom = norm_in.view_bottom or existing.view_bottom,
     rebuild_preamble = (existing.rebuild_preamble == true) or (norm_in.rebuild_preamble == true),
     sync_to_root = (existing.sync_to_root == true) or (norm_in.sync_to_root == true),
     fast_initial = (existing.fast_initial == true) and (norm_in.fast_initial == true),
     bufnr = (norm_in.bufnr ~= nil) and norm_in.bufnr or existing.bufnr,
     cursor_line = cursor_line,
     trigger = trigger,
+    delay_ms = delay_ms,
+    in_insert = norm_in.in_insert == true,
   }
+end
+
+---Extract a compact signature of lines affecting `.aux`, `.toc`, or `.bcf` (labels, cites, headings).
+---@param lines string[] | nil
+---@return string
+local function extract_aux_ref_signature(lines)
+  if type(lines) ~= "table" then
+    return ""
+  end
+  local parts = {}
+  for _, raw in ipairs(lines) do
+    if type(raw) == "string" and raw:find("\\", 1, true) then
+      if
+        raw:find("\\label", 1, true)
+        or raw:find("cite", 1, true)
+        or raw:find("\\bib", 1, true)
+        or raw:find("\\addbibresource", 1, true)
+        or raw:find("\\section", 1, true)
+        or raw:find("\\subsection", 1, true)
+        or raw:find("\\subsubsection", 1, true)
+        or raw:find("\\chapter", 1, true)
+        or raw:find("\\part", 1, true)
+        or raw:find("\\caption", 1, true)
+        or raw:find("\\tableofcontents", 1, true)
+        or raw:find("\\listof", 1, true)
+        or raw:find("\\include", 1, true)
+        or raw:find("\\input", 1, true)
+        or raw:find("\\ref", 1, true)
+        or raw:find("\\eqref", 1, true)
+        or raw:find("\\cref", 1, true)
+      then
+        parts[#parts + 1] = strip_tex_comment(raw)
+      end
+    end
+  end
+  return table.concat(parts, "\n")
 end
 
 ---Extract `\include{...}` relative targets from TeX source text.
@@ -1202,6 +1394,9 @@ local function snapshot_entry(entry)
     has_timer = entry.timer ~= nil,
     pending_req = entry.pending_req and vim.deepcopy(entry.pending_req) or nil,
     last_duration_ms = entry.last_duration_ms,
+    ema_build_ms = entry.ema_build_ms,
+    has_completed_full_build = entry.has_completed_full_build == true,
+    needs_synctex_refresh = entry.needs_synctex_refresh == true,
     last_result = entry.last_result and vim.deepcopy(entry.last_result) or nil,
     run_count = entry.run_count,
     engine_invocations = entry.engine_invocations,
@@ -1212,6 +1407,7 @@ local function snapshot_entry(entry)
     preamble_poisoned = entry.preamble_poisoned == true,
     preamble_hash = entry.preamble_hash,
     preamble_dumps = entry.preamble_dumps,
+    warm_worker_ready = warm_worker.is_ready(entry.project.project_hash),
     errors = entry.errors or 0,
     warnings = entry.warnings or 0,
     last_diagnostics = vim.deepcopy(entry.last_diagnostics or {}),
@@ -1253,10 +1449,13 @@ local function ensure_entry(project)
       ws = nil,
       last_result = nil,
       last_duration_ms = nil,
+      ema_build_ms = nil,
       last_mode = "full",
       bib_hash = nil,
       bib_tool_used = nil,
       has_completed_full_build = false,
+      last_aux_ref_sig = nil,
+      needs_synctex_refresh = false,
       run_count = 0,
       engine_invocations = 0,
       bib_invocations = 0,
@@ -1269,6 +1468,9 @@ local function ensure_entry(project)
       last_diagnostics = {},
       last_log_path = nil,
       last_sync_meta = nil,
+      last_diag_run_id = 0,
+      dying_steps = {},
+      alt_slot = false,
       seq = 0,
     }
     states[project.project_hash] = entry
@@ -1289,6 +1491,7 @@ local function make_result(project, req, opts)
     mode = req.mode,
     engine = project.engine,
     used_fmt = opts.used_fmt == true,
+    used_warm_worker = opts.used_warm_worker == true,
     pdf_updated = opts.pdf_updated == true,
     live_pdf = opts.live_pdf,
     live_synctex = opts.live_synctex,
@@ -1399,8 +1602,12 @@ local function spawn_step(run, cmd, opts, on_step_done)
     grace_timer = nil,
     timeout_timer = nil,
   }
-  step.kill = function()
-    kill_step_process_group(step, grace_ms)
+  step.kill = function(immediate)
+    if immediate then
+      kill_step_process_group(step, 0)
+    else
+      kill_step_process_group(step, grace_ms)
+    end
   end
   run.current_step = step
 
@@ -1412,6 +1619,9 @@ local function spawn_step(run, cmd, opts, on_step_done)
   }, function(res)
     -- Stop timers synchronously in the libuv callback before scheduling to prevent PID reuse races.
     step.exited = true
+    if run.entry and run.entry.dying_steps then
+      run.entry.dying_steps[step] = nil
+    end
     close_handle(step.grace_timer)
     step.grace_timer = nil
     close_handle(step.timeout_timer)
@@ -1484,12 +1694,38 @@ local function build_engine_cmd(run)
   if run.used_fmt and type(run.fmt_path) == "string" and run.fmt_path ~= "" then
     table.insert(cmd, "-fmt=" .. run.fmt_path)
   end
+
+  local is_edit_draft = (run.req.trigger == "edit") and not run.req.sync_to_root
+  local synctex_enabled = not (run.cfg.synctex and run.cfg.synctex.enabled == false)
+  local desired_synctex_flag = nil
+  run.expected_synctex_ext = nil
+  run.skipped_synctex = false
+  if synctex_enabled then
+    if is_edit_draft then
+      local mode = run.cfg.compiler and run.cfg.compiler.draft_synctex or "uncompressed"
+      if mode == "off" and run.req.in_insert then
+        desired_synctex_flag = "-synctex=0"
+        run.skipped_synctex = true
+      elseif mode == "uncompressed" then
+        desired_synctex_flag = "-synctex=-1"
+        run.expected_synctex_ext = ".synctex"
+      else
+        desired_synctex_flag = "-synctex=1"
+        run.expected_synctex_ext = ".synctex.gz"
+      end
+    else
+      desired_synctex_flag = "-synctex=1"
+      run.expected_synctex_ext = ".synctex.gz"
+    end
+  end
+
   local has_shell_escape = false
   local has_interaction = false
   local has_file_line_error = false
   local has_halt_on_error = false
   local has_synctex = false
   for _, arg in ipairs(run.cfg.compiler.extra_args or {}) do
+    local pushed_arg = arg
     if arg == "-shell-escape" or arg == "--shell-escape" then
       has_shell_escape = true
     elseif vim.startswith(arg, "-interaction=") or vim.startswith(arg, "--interaction=") then
@@ -1505,11 +1741,14 @@ local function build_engine_cmd(run)
       has_halt_on_error = true
     elseif vim.startswith(arg, "-synctex=") or vim.startswith(arg, "--synctex=") then
       has_synctex = true
+      if is_edit_draft and desired_synctex_flag and (arg == "-synctex=1" or arg == "--synctex=1") then
+        pushed_arg = desired_synctex_flag
+      end
     end
-    table.insert(cmd, arg)
+    table.insert(cmd, pushed_arg)
   end
-  if not has_synctex and run.cfg.synctex and run.cfg.synctex.enabled ~= false then
-    table.insert(cmd, "-synctex=1")
+  if not has_synctex and desired_synctex_flag then
+    table.insert(cmd, desired_synctex_flag)
   end
   if not has_interaction then
     table.insert(cmd, "-interaction=nonstopmode")
@@ -1524,8 +1763,29 @@ local function build_engine_cmd(run)
     table.insert(cmd, "-shell-escape")
   end
   table.insert(cmd, "-jobname=" .. run.jobname)
-  table.insert(cmd, "-output-directory=" .. run.ws.build_dir)
-  table.insert(cmd, run.tex_input)
+  table.insert(cmd, "-output-directory=" .. (run.build_dir or run.ws.build_dir))
+
+  local tex_arg = run.tex_input
+  if
+    is_edit_draft
+    and run.project.engine == "pdflatex"
+    and not run.skip_padding
+    and type(run.tex_input) == "string"
+    and not run.tex_input:find('"', 1, true)
+  then
+    local prefix = ""
+    if run.cfg.compiler and run.cfg.compiler.draft_uncompressed_pdf then
+      prefix = prefix .. "\\pdfcompresslevel=0\\pdfobjcompresslevel=0"
+    end
+    if run.cfg.compiler and run.cfg.compiler.draft_nofiles and run.req.mode == "full" and run.allow_draft_nofiles then
+      prefix = prefix .. "\\nofiles"
+    end
+    if prefix ~= "" then
+      tex_arg = prefix .. '\\input{"' .. run.tex_input .. '"}'
+    end
+  end
+
+  table.insert(cmd, tex_arg)
   return cmd
 end
 
@@ -1579,8 +1839,25 @@ local function resolve_partial_slice(ws, project, req, cfg)
     return nil
   end
   local active_lines = vim.api.nvim_buf_get_lines(target_buf, 0, -1, false)
-  local granularity = cfg.partial and cfg.partial.granularity or "auto"
-  return partial.find_enclosing_unit(active_lines, cursor_line, source_file, granularity)
+  local granularity = req.granularity or (cfg.partial and cfg.partial.granularity) or "auto"
+  local view_top = req.view_top
+  local view_bottom = req.view_bottom
+  if (view_top == nil or view_bottom == nil) and vim.api.nvim_win_get_buf(0) == target_buf then
+    local ok_top, top_l = pcall(vim.fn.line, "w0")
+    local ok_bot, bot_l = pcall(vim.fn.line, "w$")
+    if ok_top and type(top_l) == "number" and top_l >= 1 then
+      view_top = view_top or top_l
+    end
+    if ok_bot and type(bot_l) == "number" and bot_l >= 1 then
+      view_bottom = view_bottom or bot_l
+    end
+  end
+  return partial.find_enclosing_unit(active_lines, cursor_line, source_file, granularity, {
+    bufnr = target_buf,
+    view_top = view_top,
+    view_bottom = view_bottom,
+    margin_lines = cfg.partial and cfg.partial.viewport_margin_lines or 25,
+  })
 end
 
 ---Build `%`-padded preamble lines (lines 1 .. document_line - 1) for compiling against a precompiled `.fmt`.
@@ -1603,8 +1880,9 @@ end
 ---Build and write `src/partial_main.tex` and configure `run` for a `-jobname=partial` compile.
 ---@param run table
 ---@param use_fmt boolean
+---@param skip_padding boolean | nil
 ---@return boolean ok
-local function prepare_partial_input(run, use_fmt)
+local function prepare_partial_input(run, use_fmt, skip_padding)
   local slice = run.partial_slice
   local main_lines = run.orig_main_lines
   local doc_line = run.partial_document_line
@@ -1614,8 +1892,14 @@ local function prepare_partial_input(run, use_fmt)
 
   local plan = run.preamble_plan
   local padded = false
+  local use_endofdump = false
   local preamble_lines = {}
-  if use_fmt and plan and plan.supported and type(plan.split_line) == "number" and plan.split_line > 1 then
+  if use_fmt and skip_padding and plan and plan.supported then
+    use_endofdump = true
+    for _, line in ipairs(plan.tail_lines or {}) do
+      table.insert(preamble_lines, line)
+    end
+  elseif use_fmt and plan and plan.supported and type(plan.split_line) == "number" and plan.split_line > 1 then
     preamble_lines = build_padded_preamble_lines(main_lines, plan, doc_line)
     padded = true
   else
@@ -1633,10 +1917,18 @@ local function prepare_partial_input(run, use_fmt)
     end
   end
 
+  local is_edit_draft = (run.req.trigger == "edit") and not run.req.sync_to_root
+  local uncompressed_pdf = use_endofdump
+    and is_edit_draft
+    and (run.project.engine == "pdflatex")
+    and (run.cfg.compiler and run.cfg.compiler.draft_uncompressed_pdf == true)
+
   local partial_doc = partial.build_document(preamble_lines, slice, {
     main_aux_path = main_aux_path,
     use_nofiles = true,
     padded_preamble = padded,
+    use_endofdump = use_endofdump,
+    uncompressed_pdf = uncompressed_pdf,
   })
 
   local synth_path = shadow.write_entrypoint(run.ws, "partial_main.tex", partial_doc.lines)
@@ -1644,12 +1936,13 @@ local function prepare_partial_input(run, use_fmt)
     return false
   end
 
+  local target_build_dir = run.build_dir or run.ws.build_dir
   run.jobname = "partial"
   run.tex_input = synth_path
-  run.build_pdf = vim.fs.joinpath(run.ws.build_dir, "partial.pdf")
+  run.build_pdf = vim.fs.joinpath(target_build_dir, "partial.pdf")
   run.live_pdf = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".pdf")
   run.live_synctex = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".synctex.gz")
-  run.log_path = vim.fs.joinpath(run.ws.build_dir, "partial.log")
+  run.log_path = vim.fs.joinpath(target_build_dir, "partial.log")
   run.root_pdf = nil
   run.line_offset = partial_doc.line_offset
   run.source_override = slice.source_file
@@ -1662,16 +1955,17 @@ end
 ---@param entry table
 ---@param run table
 local function fallback_run_to_full(entry, run)
+  local target_build_dir = run.build_dir or run.ws.build_dir
   run.req.mode = "full"
   run.partial_slice = nil
   run.partial_document_line = nil
   run.partial_padded = false
   run.jobname = run.project.jobname
   run.tex_input = run.orig_main_shadow or run.project.main_tex
-  run.build_pdf = vim.fs.joinpath(run.ws.build_dir, run.project.jobname .. ".pdf")
+  run.build_pdf = vim.fs.joinpath(target_build_dir, run.project.jobname .. ".pdf")
   run.live_pdf = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".pdf")
   run.live_synctex = vim.fs.joinpath(run.ws.live_dir, run.project.jobname .. ".synctex.gz")
-  run.log_path = vim.fs.joinpath(run.ws.build_dir, run.project.jobname .. ".log")
+  run.log_path = vim.fs.joinpath(target_build_dir, run.project.jobname .. ".log")
   run.root_pdf = (run.req.sync_to_root == true)
       and vim.fs.joinpath(run.project.root_dir, run.project.jobname .. ".pdf")
     or nil
@@ -1685,8 +1979,9 @@ end
 ---Restore unpadded main.tex (or unpadded partial_main.tex) input when falling back from `-fmt` to plain `pdflatex`.
 ---@param run table
 local function restore_plain_main_input(run)
+  run.skip_padding = false
   if run.req and run.req.mode == "partial" and run.partial_slice then
-    prepare_partial_input(run, false)
+    prepare_partial_input(run, false, false)
     return
   end
 
@@ -1752,7 +2047,10 @@ local function finish_run(entry, run, outcome)
 
   local duration_ms = (vim.uv.hrtime() - run.t0) / 1e6
   local live_pdf = (run.live_pdf and vim.uv.fs_stat(run.live_pdf) ~= nil) and run.live_pdf or nil
-  local live_synctex = (run.live_synctex and vim.uv.fs_stat(run.live_synctex) ~= nil) and run.live_synctex or nil
+  local live_synctex = find_existing_synctex(run.live_pdf, run.expected_synctex_ext)
+  if not live_synctex and run.live_synctex and vim.uv.fs_stat(run.live_synctex) ~= nil then
+    live_synctex = run.live_synctex
+  end
   local log_path = (run.log_path and vim.uv.fs_stat(run.log_path) ~= nil) and run.log_path or nil
 
   ---@type NuxifierSyncMeta
@@ -1778,6 +2076,7 @@ local function finish_run(entry, run, outcome)
     local result = make_result(run.project, run.req, {
       ok = final_outcome.ok,
       used_fmt = run.used_fmt == true,
+      used_warm_worker = run.used_warm_worker == true,
       pdf_updated = final_outcome.pdf_updated,
       live_pdf = live_pdf,
       live_synctex = live_synctex,
@@ -1802,15 +2101,26 @@ local function finish_run(entry, run, outcome)
     end
     if not final_outcome.cancelled then
       entry.last_duration_ms = duration_ms
+      if final_outcome.ok and run.reruns_done == 0 and run.bib_runs_done == 0 then
+        entry.ema_build_ms = entry.ema_build_ms and (0.7 * entry.ema_build_ms + 0.3 * duration_ms) or duration_ms
+      end
       if diag_items ~= nil and diag_counts ~= nil then
+        entry.last_diag_run_id = math.max(entry.last_diag_run_id or 0, run.id)
         entry.errors = diag_counts.errors or 0
         entry.warnings = diag_counts.warnings or 0
         entry.last_diagnostics = diag_items
       end
     end
 
+    local should_drain_now = false
+    if not entry.active_run and entry.pending_req then
+      local min_drain = math.min(run.cfg.debounce_ms or 0, run.cfg.debounce_boundary_ms or 15)
+      should_drain_now = (not entry.timer)
+        or (not final_outcome.cancelled and run.cfg.smart_debounce ~= false and duration_ms >= min_drain)
+    end
+
     if entry.pending_req then
-      if entry.timer then
+      if entry.timer and not should_drain_now then
         entry.state = "debouncing"
       else
         entry.state = "compiling"
@@ -1831,7 +2141,11 @@ local function finish_run(entry, run, outcome)
       end
     end
 
-    if not entry.active_run and entry.pending_req and not entry.timer then
+    if not entry.active_run and entry.pending_req and should_drain_now then
+      if entry.timer then
+        close_handle(entry.timer)
+        entry.timer = nil
+      end
       start_pending_run(entry)
     end
 
@@ -1846,17 +2160,9 @@ local function finish_run(entry, run, outcome)
   end
 
   ---@param tex_items NuxifierDiagnosticItem[]
-  local function publish_and_finalize(tex_items)
-    if run.cancelled or states[entry.project.project_hash] ~= entry then
-      finalize({
-        ok = false,
-        cancelled = true,
-        exit_code = outcome.exit_code,
-        pdf_updated = outcome.pdf_updated,
-      }, nil, nil)
-      return
-    end
-
+  ---@return NuxifierDiagnosticItem[] all_items
+  ---@return NuxifierDiagnosticCounts counts
+  local function merge_and_publish_diagnostics(tex_items)
     ---@type NuxifierDiagnosticItem[]
     local all_items = {}
     local seen = {}
@@ -1894,6 +2200,54 @@ local function finish_run(entry, run, outcome)
     end
 
     local counts = parser.publish_diagnostics(all_items, run.project.root_dir)
+    return all_items, counts
+  end
+
+  -- Fast path: on clean edit builds, release active_run and drain pending edits BEFORE log parsing.
+  if outcome.ok and run.req.trigger == "edit" then
+    if entry.errors and entry.errors > 0 then
+      entry.errors = 0
+      entry.last_diagnostics = {}
+      parser.publish_diagnostics({}, run.project.root_dir)
+    end
+
+    local mode_str = (vim.api.nvim_get_mode().mode or "n")
+    local in_insert = (run.req.in_insert == true) or vim.startswith(mode_str, "i") or vim.startswith(mode_str, "R")
+    local diag_cfg = run.cfg.diagnostics or {}
+    local skip_log_parse = in_insert and (diag_cfg.update_in_insert ~= true) and (diag_cfg.parse_in_insert ~= true)
+
+    finalize(outcome, nil, nil)
+
+    if not skip_log_parse and log_path then
+      local captured_run_id = run.id
+      parser.parse_log_async(log_path, run.ws, build_meta, run.cfg, function(tex_items)
+        if states[entry.project.project_hash] ~= entry or captured_run_id < (entry.last_diag_run_id or 0) then
+          return
+        end
+        local all_items, counts = merge_and_publish_diagnostics(tex_items or {})
+        entry.last_diag_run_id = captured_run_id
+        entry.errors = counts.errors or 0
+        entry.warnings = counts.warnings or 0
+        entry.last_diagnostics = all_items
+        notify_state_change(entry)
+      end)
+    end
+    return
+  end
+
+  ---@param tex_items NuxifierDiagnosticItem[]
+  local function publish_and_finalize(tex_items)
+    if run.cancelled or states[entry.project.project_hash] ~= entry then
+      finalize({
+        ok = false,
+        cancelled = true,
+        exit_code = outcome.exit_code,
+        pdf_updated = outcome.pdf_updated,
+      }, nil, nil)
+      return
+    end
+
+    local all_items, counts = merge_and_publish_diagnostics(tex_items)
     finalize(outcome, all_items, counts)
   end
 
@@ -1921,6 +2275,7 @@ local function start_run(entry, req, callbacks)
   local run_req = vim.deepcopy(req)
   local run = {
     id = entry.seq,
+    entry = entry,
     project = project,
     req = run_req,
     cfg = cfg,
@@ -1931,6 +2286,7 @@ local function start_run(entry, req, callbacks)
     t0 = vim.uv.hrtime(),
     current_step = nil,
     ws = nil,
+    build_dir = nil,
     env = nil,
     jobname = project.jobname,
     tex_input = project.main_tex,
@@ -1944,6 +2300,18 @@ local function start_run(entry, req, callbacks)
     bib_outputs = {},
     last_exit_code = 0,
     used_fmt = false,
+    used_warm_worker = false,
+    warm_ctx = nil,
+    warm_fallback_tried = false,
+    warm_saved_use_fmt = false,
+    warm_saved_fmt_path = nil,
+    warm_saved_skip_padding = false,
+    warm_saved_build_pdf = nil,
+    warm_saved_log_path = nil,
+    warm_saved_line_offset = 0,
+    warm_saved_source_override = nil,
+    warm_saved_synthetic_file = nil,
+    include_targets = nil,
     fmt_path = nil,
     preamble_plan = nil,
     fmt_fallback_tried = false,
@@ -1980,12 +2348,31 @@ local function start_run(entry, req, callbacks)
     return
   end
 
-  -- Preserve previously tracked shadowed files so sync_buffers removes stale shadows on save/delete.
+  -- Preserve previously tracked shadowed files and ticks so unchanged dirty buffers skip rewrites.
   if entry.ws and entry.ws.base_dir == ws.base_dir then
     ws.shadowed_files = entry.ws.shadowed_files or {}
+    ws.synced_ticks = entry.ws.synced_ticks or {}
   end
 
-  local _, sync_err = shadow.sync_buffers(ws)
+  local main_norm = normalize_abs(project.main_tex)
+  local mem_main_lines, mem_main_dirty = shadow.get_loaded_buffer_lines(main_norm)
+  -- If main.tex is dirty and we already have a cached padded .fmt plan, skip unpadded write in sync_buffers
+  -- and let launch_engine write the padded main.tex once.
+  local skip_write_paths = nil
+  if
+    mem_main_dirty
+    and mem_main_lines
+    and run.req.mode == "full"
+    and cfg.preamble
+    and cfg.preamble.enabled
+    and cfg.preamble.mode ~= "off"
+    and entry.preamble_cached
+    and not run.req.rebuild_preamble
+  then
+    skip_write_paths = { [main_norm] = true }
+  end
+
+  local _, sync_err = shadow.sync_buffers(ws, nil, skip_write_paths and { skip_write_paths = skip_write_paths } or nil)
   if sync_err then
     vim.schedule(function()
       finish_run(entry, run, {
@@ -2000,18 +2387,42 @@ local function start_run(entry, req, callbacks)
 
   entry.ws = ws
   run.ws = ws
+  run.build_dir = ws.build_dir
+  if
+    run.req.trigger == "edit"
+    and cfg.compiler
+    and cfg.compiler.double_buffer_build
+    and entry.has_completed_full_build
+    and next(entry.dying_steps) ~= nil
+  then
+    local slot_name = entry.alt_slot and "build_b" or "build_a"
+    entry.alt_slot = not entry.alt_slot
+    local alt_dir = vim.fs.joinpath(ws.base_dir, slot_name)
+    if mkdir_p(alt_dir) then
+      for _, ext in ipairs({ ".aux", ".bbl", ".bcf" }) do
+        local src_f = vim.fs.joinpath(ws.build_dir, project.jobname .. ext)
+        local dst_f = vim.fs.joinpath(alt_dir, project.jobname .. ext)
+        local st_f = vim.uv.fs_stat(src_f)
+        if st_f and st_f.type == "file" and st_f.size > 0 then
+          pcall(vim.uv.fs_copyfile, src_f, dst_f)
+        end
+      end
+      run.build_dir = alt_dir
+    end
+  end
   run.env = shadow.build_env(ws)
 
   if run.req.rebuild_preamble then
     preamble.clear_poison(project.project_hash)
     preamble.clear_cache(ws)
+    warm_worker.stop(project.project_hash)
+    warm_worker.clear_poison(project.project_hash)
     entry.preamble_cached = false
     entry.preamble_poisoned = false
     entry.preamble_hash = nil
     notify_state_change(entry)
   end
 
-  local main_norm = normalize_abs(project.main_tex)
   local orig_shadow = ws.shadowed_files[main_norm]
   run.orig_main_shadow = orig_shadow
   run.orig_main_was_shadowed = orig_shadow ~= nil
@@ -2019,14 +2430,20 @@ local function start_run(entry, req, callbacks)
   run.tex_input = orig_shadow or project.main_tex
   run.live_pdf = vim.fs.joinpath(ws.live_dir, project.jobname .. ".pdf")
   run.live_synctex = vim.fs.joinpath(ws.live_dir, project.jobname .. ".synctex.gz")
+  run.skip_padding = false
+  run.allow_draft_nofiles = false
+  run.ref_sig = nil
+  run.expected_synctex_ext = nil
+  run.skipped_synctex = false
+  run.skipped_main_sync_write = (skip_write_paths ~= nil)
 
   if run.req.mode == "partial" then
     local slice = resolve_partial_slice(ws, project, run.req, cfg)
     if slice then
       run.partial_slice = slice
       run.jobname = "partial"
-      run.build_pdf = vim.fs.joinpath(ws.build_dir, "partial.pdf")
-      run.log_path = vim.fs.joinpath(ws.build_dir, "partial.log")
+      run.build_pdf = vim.fs.joinpath(run.build_dir, "partial.pdf")
+      run.log_path = vim.fs.joinpath(run.build_dir, "partial.log")
       run.root_pdf = nil
       run.source_override = slice.source_file
       local slice_includes = extract_include_targets(table.concat(slice.lines, "\n"))
@@ -2037,8 +2454,8 @@ local function start_run(entry, req, callbacks)
       fallback_run_to_full(entry, run)
     end
   else
-    run.build_pdf = vim.fs.joinpath(ws.build_dir, run.jobname .. ".pdf")
-    run.log_path = vim.fs.joinpath(ws.build_dir, run.jobname .. ".log")
+    run.build_pdf = vim.fs.joinpath(run.build_dir, run.jobname .. ".pdf")
+    run.log_path = vim.fs.joinpath(run.build_dir, run.jobname .. ".log")
     run.root_pdf = (run.req.sync_to_root == true)
         and vim.fs.joinpath(project.root_dir, run.jobname .. ".pdf")
       or nil
@@ -2070,40 +2487,71 @@ local function start_run(entry, req, callbacks)
           return
         end
 
-      if not ok_swap then
+        if not ok_swap then
+          finish_run(entry, run, {
+            ok = false,
+            cancelled = false,
+            exit_code = (run.last_exit_code ~= 0) and run.last_exit_code or 1,
+            pdf_updated = false,
+          })
+          return
+        end
+
+        if run.req.mode == "full" and not run.req.fast_initial then
+          entry.has_completed_full_build = true
+          if not run.allow_draft_nofiles and type(run.ref_sig) == "string" then
+            entry.last_aux_ref_sig = run.ref_sig
+          end
+        end
+        if run.skipped_synctex then
+          entry.needs_synctex_refresh = true
+        elseif run.expected_synctex_ext ~= nil then
+          entry.needs_synctex_refresh = false
+        end
+
+        if run.used_fmt and run.preamble_plan and run.preamble_plan.hash and run.fmt_path then
+          preamble.mark_verified(project.project_hash, run.preamble_plan.hash, run.fmt_path)
+          entry.preamble_cached = true
+          entry.preamble_poisoned = false
+        end
+
+        if run.req.mode == "full" and not run.req.fast_initial and not run.used_warm_worker then
+          if run.orig_main_lines and warm_worker.is_enabled(project, run.cfg) then
+            local prewarm_ctx = warm_worker.build_context(
+              project,
+              ws,
+              run.orig_main_lines,
+              run.preamble_plan,
+              run.used_fmt and run.fmt_path or nil,
+              run.skip_padding == true,
+              run.cfg,
+              { in_insert = false, include_targets = run.include_targets }
+            )
+            if prewarm_ctx then
+              warm_worker.prewarm(project, ws, prewarm_ctx, run.cfg)
+            end
+          end
+        end
+
         finish_run(entry, run, {
-          ok = false,
+          ok = true,
           cancelled = false,
-          exit_code = (run.last_exit_code ~= 0) and run.last_exit_code or 1,
-          pdf_updated = false,
+          exit_code = 0,
+          pdf_updated = true,
         })
-        return
-      end
-
-      if run.req.mode == "full" and not run.req.fast_initial then
-        entry.has_completed_full_build = true
-      end
-
-      if run.used_fmt and run.preamble_plan and run.preamble_plan.hash and run.fmt_path then
-        preamble.mark_verified(project.project_hash, run.preamble_plan.hash, run.fmt_path)
-        entry.preamble_cached = true
-        entry.preamble_poisoned = false
-      end
-
-      finish_run(entry, run, {
-        ok = true,
-        cancelled = false,
-        exit_code = 0,
-        pdf_updated = true,
-      })
-    end,
+      end,
       function()
         return run.cancelled
-      end
+      end,
+      {
+        zero_copy = (run.req.trigger == "edit") and (run.root_pdf == nil),
+        prefer_synctex = run.expected_synctex_ext,
+      }
     )
   end
 
   local run_engine_pass
+  local launch_engine_fn = nil
 
   local function check_reruns_then_promote()
     if run.cancelled then
@@ -2164,7 +2612,25 @@ local function start_run(entry, req, callbacks)
 
     run.last_exit_code = step_res.code
     if step_res.code ~= 0 then
-      if should_retry_without_fmt(run, step_res) then
+      if
+        run.used_warm_worker
+        and not run.warm_fallback_tried
+        and run.warm_ctx
+        and not warm_worker.is_verified(project.project_hash, run.warm_ctx.preamble_sig)
+        and type(launch_engine_fn) == "function"
+      then
+        run.used_warm_worker = false
+        run.warm_fallback_tried = true
+        run.build_pdf = run.warm_saved_build_pdf
+        run.log_path = run.warm_saved_log_path
+        run.line_offset = run.warm_saved_line_offset
+        run.source_override = run.warm_saved_source_override
+        run.synthetic_file = run.warm_saved_synthetic_file
+        launch_engine_fn(run.warm_saved_use_fmt, run.warm_saved_fmt_path, run.warm_saved_skip_padding, nil)
+        return
+      end
+
+      if not run.used_warm_worker and should_retry_without_fmt(run, step_res) then
         local plan = run.preamble_plan
         if is_format_load_error(step_res) and plan and plan.hash then
           preamble.mark_poisoned(project.project_hash, plan.hash, "corrupted or incompatible .fmt file")
@@ -2191,6 +2657,16 @@ local function start_run(entry, req, callbacks)
         pdf_updated = false,
       })
       return
+    end
+
+    if run.used_warm_worker and run.warm_ctx then
+      warm_worker.mark_verified(project.project_hash, run.warm_ctx.preamble_sig)
+    elseif run.warm_fallback_tried and run.warm_ctx then
+      warm_worker.mark_poisoned(
+        project.project_hash,
+        run.warm_ctx.preamble_sig,
+        "warm worker failed while plain engine succeeded"
+      )
     end
 
     if run.fmt_fallback_tried and not run.fmt_fallback_poisoned and run.preamble_plan and run.preamble_plan.hash then
@@ -2312,14 +2788,14 @@ local function start_run(entry, req, callbacks)
     entry.engine_invocations = entry.engine_invocations + 1
     local cmd = build_engine_cmd(run)
     spawn_step(run, cmd, {
-      cwd = ws.build_dir,
+      cwd = run.build_dir or ws.build_dir,
       env = run.env,
       timeout_ms = run.cfg.compiler.timeout_ms,
     }, after_engine_pass)
   end
 
   -- Ensure \include subdirectories exist, analyze preamble, and ensure .fmt before engine pass.
-  read_file_async(run.tex_input, function(tex_content)
+  local function process_main_lines(main_lines, tex_content_opt)
     if run.cancelled then
       finish_run(entry, run, {
         ok = false,
@@ -2330,12 +2806,7 @@ local function start_run(entry, req, callbacks)
       return
     end
 
-    local include_targets = extract_include_targets(tex_content)
-    if #include_targets > 0 then
-      shadow.ensure_include_dirs(ws, include_targets)
-    end
-
-    if type(tex_content) ~= "string" then
+    if type(main_lines) ~= "table" then
       if run.req.mode == "partial" then
         fallback_run_to_full(entry, run)
       end
@@ -2343,8 +2814,31 @@ local function start_run(entry, req, callbacks)
       return
     end
 
-    local main_lines = split_tex_lines(tex_content)
+    local include_targets = extract_include_targets(tex_content_opt or table.concat(main_lines, "\n"))
+    run.include_targets = include_targets
+    if #include_targets > 0 then
+      shadow.ensure_include_dirs(ws, include_targets)
+      if run.build_dir and run.build_dir ~= ws.build_dir then
+        shadow.ensure_include_dirs({ build_dir = run.build_dir, root_dir = ws.root_dir }, include_targets)
+      end
+    end
+
     run.orig_main_lines = main_lines
+    local ref_sig = extract_aux_ref_signature(main_lines)
+    if run.req.bufnr and vim.api.nvim_buf_is_valid(run.req.bufnr) then
+      local cur_name = vim.api.nvim_buf_get_name(run.req.bufnr)
+      if cur_name ~= "" and normalize_abs(cur_name) ~= main_norm then
+        local cur_lines = vim.api.nvim_buf_get_lines(run.req.bufnr, 0, -1, false)
+        ref_sig = ref_sig .. "\0" .. extract_aux_ref_signature(cur_lines)
+      end
+    end
+    run.ref_sig = ref_sig
+    run.allow_draft_nofiles = (run.req.trigger == "edit")
+      and (run.req.mode == "full")
+      and entry.has_completed_full_build
+      and (entry.last_aux_ref_sig ~= nil)
+      and (entry.last_aux_ref_sig == ref_sig)
+
     local detected_engine = root.detect_engine(project.main_tex, main_lines, run.cfg)
     project.engine = detected_engine
     entry.project.engine = detected_engine
@@ -2358,23 +2852,112 @@ local function start_run(entry, req, callbacks)
       end
     end
 
+    local function ensure_unpadded_main_written()
+      if run.skipped_main_sync_write and run.orig_main_lines and run.main_relpath then
+        local p = shadow.write_entrypoint(ws, run.main_relpath, run.orig_main_lines)
+        if p then
+          ws.shadowed_files[main_norm] = p
+          run.tex_input = p
+          run.orig_main_shadow = p
+          run.skipped_main_sync_write = false
+        end
+      end
+    end
+
     ---@param use_fmt boolean
     ---@param fmt_path string | nil
     ---@param skip_padding boolean
-    local function launch_engine(use_fmt, fmt_path, skip_padding)
+    ---@param effective_split_line integer | nil
+    local function launch_engine(use_fmt, fmt_path, skip_padding, effective_split_line)
+      if use_fmt and type(effective_split_line) == "number" and run.preamble_plan then
+        run.preamble_plan.split_line = effective_split_line
+      end
+      run.skip_padding = (use_fmt == true) and (skip_padding == true)
+
+      -- Fast path: dispatch directly to a prewarmed standby TeX worker paused at `\read-1`.
+      local warm_eligible = (run.req.trigger == "edit")
+        and not run.req.sync_to_root
+        and not run.req.fast_initial
+        and not run.req.rebuild_preamble
+        and entry.has_completed_full_build
+        and not run.warm_fallback_tried
+        and warm_worker.is_enabled(project, run.cfg)
+        and (
+          (run.req.mode == "partial" and run.partial_slice ~= nil)
+          or (run.req.mode == "full" and run.allow_draft_nofiles)
+        )
+
+      if warm_eligible then
+        local warm_ctx = warm_worker.build_context(
+          project,
+          ws,
+          main_lines,
+          run.preamble_plan,
+          use_fmt and fmt_path or nil,
+          skip_padding == true,
+          run.cfg,
+          { in_insert = run.req.in_insert, include_targets = run.include_targets }
+        )
+        local body_lines = nil
+        local body_offset = 0
+        local body_source_override = nil
+        if warm_ctx then
+          if run.req.mode == "partial" and run.partial_slice then
+            body_lines, body_offset = warm_worker.build_partial_body_lines(run.partial_slice)
+            body_source_override = run.partial_slice.source_file
+          else
+            body_lines = warm_worker.build_full_body_lines(main_lines, warm_ctx.doc_start, warm_ctx.doc_end)
+            body_offset = 0
+            body_source_override = project.main_tex
+          end
+        end
+
+        if warm_ctx and body_lines then
+          local warm_step = warm_worker.dispatch(project, ws, warm_ctx, body_lines, run.cfg, after_engine_pass)
+          if warm_step then
+            run.warm_saved_use_fmt = use_fmt == true
+            run.warm_saved_fmt_path = fmt_path
+            run.warm_saved_skip_padding = skip_padding == true
+            run.warm_saved_build_pdf = run.build_pdf
+            run.warm_saved_log_path = run.log_path
+            run.warm_saved_line_offset = run.line_offset
+            run.warm_saved_source_override = run.source_override
+            run.warm_saved_synthetic_file = run.synthetic_file
+
+            run.used_warm_worker = true
+            run.warm_ctx = warm_ctx
+            run.current_step = warm_step
+            run.build_pdf = warm_step.pdf_path
+            run.log_path = warm_step.log_path
+            run.line_offset = body_offset
+            run.source_override = body_source_override
+            run.synthetic_file = warm_step.body_path
+            run.used_fmt = warm_step.used_fmt == true
+            run.fmt_path = warm_step.used_fmt and warm_ctx.fmt_path or nil
+            run.expected_synctex_ext = warm_step.expected_synctex_ext
+            run.skipped_synctex = warm_step.skipped_synctex == true
+            entry.engine_invocations = entry.engine_invocations + 1
+            entry.state = "compiling"
+            notify_state_change(entry)
+            return
+          end
+        end
+      end
+
       if run.req.mode == "partial" and run.partial_slice then
-        -- mylatexformat skips preamble lines before \begin{document}, which would skip \nofiles and main.aux import.
-        local effective_fmt = use_fmt and not skip_padding
-        local ok_partial = prepare_partial_input(run, effective_fmt)
+        local ok_partial = prepare_partial_input(run, use_fmt == true, skip_padding == true)
         if not ok_partial then
+          ensure_unpadded_main_written()
           fallback_run_to_full(entry, run)
           run.used_fmt = false
           run.fmt_path = nil
+          run.skip_padding = false
           entry.preamble_cached = false
         else
-          run.used_fmt = effective_fmt
-          run.fmt_path = effective_fmt and fmt_path or nil
-          if not effective_fmt then
+          run.used_fmt = use_fmt == true
+          run.fmt_path = use_fmt and fmt_path or nil
+          run.skip_padding = (use_fmt == true) and (skip_padding == true)
+          if not use_fmt then
             entry.preamble_cached = false
           end
         end
@@ -2388,8 +2971,10 @@ local function start_run(entry, req, callbacks)
         local padded_lines = preamble.build_shadow_main(main_lines, run.preamble_plan)
         local padded_path = shadow.write_entrypoint(ws, run.main_relpath, padded_lines)
         if not padded_path then
+          ensure_unpadded_main_written()
           run.used_fmt = false
           run.fmt_path = nil
+          run.skip_padding = false
           entry.preamble_cached = false
           entry.state = "compiling"
           notify_state_change(entry)
@@ -2397,8 +2982,38 @@ local function start_run(entry, req, callbacks)
           return
         end
         run.padded_main_written = true
+        run.skipped_main_sync_write = false
         run.tex_input = padded_path
         ws.shadowed_files[main_norm] = padded_path
+      elseif use_fmt and skip_padding then
+        local is_edit_draft = (run.req.trigger == "edit") and not run.req.sync_to_root
+        local draft_prefix = ""
+        if is_edit_draft and project.engine == "pdflatex" then
+          if run.cfg.compiler and run.cfg.compiler.draft_uncompressed_pdf then
+            draft_prefix = draft_prefix .. "\\pdfcompresslevel=0\\pdfobjcompresslevel=0"
+          end
+          if run.cfg.compiler and run.cfg.compiler.draft_nofiles and run.allow_draft_nofiles then
+            draft_prefix = draft_prefix .. "\\nofiles"
+          end
+        end
+        local draft_lines = (draft_prefix ~= "")
+            and preamble.build_mylatexformat_draft_main(main_lines, run.preamble_plan, draft_prefix)
+          or nil
+        if draft_lines then
+          local draft_path = shadow.write_entrypoint(ws, run.main_relpath, draft_lines)
+          if draft_path then
+            run.padded_main_written = true
+            run.skipped_main_sync_write = false
+            run.tex_input = draft_path
+            ws.shadowed_files[main_norm] = draft_path
+          else
+            ensure_unpadded_main_written()
+          end
+        else
+          ensure_unpadded_main_written()
+        end
+      else
+        ensure_unpadded_main_written()
       end
 
       run.used_fmt = use_fmt == true
@@ -2407,6 +3022,7 @@ local function start_run(entry, req, callbacks)
       notify_state_change(entry)
       run_engine_pass()
     end
+    launch_engine_fn = launch_engine
 
     preamble.analyze_async(project, main_lines, run.cfg, function(plan)
       if run.cancelled then
@@ -2436,7 +3052,7 @@ local function start_run(entry, req, callbacks)
         return
       end
 
-      local expected_fmt = preamble.resolve_fmt_path(ws, project, plan.hash, run.cfg.preamble.mode)
+      local expected_fmt = preamble.resolve_active_fmt_path(ws, project, plan, run.cfg)
       vim.uv.fs_stat(expected_fmt, function(st_err, st)
         vim.schedule(function()
           if run.cancelled then
@@ -2503,7 +3119,7 @@ local function start_run(entry, req, callbacks)
             entry.preamble_cached = true
             entry.preamble_poisoned = false
             entry.preamble_hash = plan.hash
-            launch_engine(true, fmt_res.fmt_path, fmt_res.skip_padding == true)
+            launch_engine(true, fmt_res.fmt_path, fmt_res.skip_padding == true, fmt_res.effective_split_line)
           end)
 
           if fmt_handle and not fmt_handle.exited then
@@ -2512,7 +3128,19 @@ local function start_run(entry, req, callbacks)
         end)
       end)
     end)
-  end)
+  end
+
+  if mem_main_dirty and mem_main_lines then
+    process_main_lines(mem_main_lines, nil)
+  else
+    read_file_async(run.tex_input, function(tex_content)
+      if type(tex_content) ~= "string" then
+        process_main_lines(nil, nil)
+      else
+        process_main_lines(split_tex_lines(tex_content), tex_content)
+      end
+    end)
+  end
 end
 
 ---Pop and start the coalesced pending request on `entry`.
@@ -2529,14 +3157,43 @@ start_pending_run = function(entry)
   start_run(entry, req, callbacks)
 end
 
+---Determine whether an incoming request should preempt the active draft run.
+---@param entry table
+---@param cfg NuxifierConfig
+---@return boolean
+local function should_cancel_active_draft(entry, cfg)
+  local active = entry.active_run
+  if not active or active.cancelled or active.finishing or active.req.trigger ~= "edit" then
+    return false
+  end
+  if entry.pending_req and entry.pending_req.trigger ~= "edit" then
+    return true
+  end
+  local mode = cfg.compiler and cfg.compiler.cancel_on_edit
+  if mode == true then
+    return true
+  end
+  if mode == "adaptive" then
+    local elapsed_ms = (vim.uv.hrtime() - active.t0) / 1e6
+    local est_ms = entry.ema_build_ms or 250
+    local ratio = (cfg.compiler and cfg.compiler.cancel_age_ratio) or 0.25
+    return elapsed_ms < (est_ms * ratio)
+  end
+  return false
+end
+
 ---Cancel the active run if it is a stale draft build (`trigger == "edit"`).
 ---@param entry table
-local function cancel_stale_draft_if_active(entry)
+---@param immediate_kill boolean | nil
+local function cancel_stale_draft_if_active(entry, immediate_kill)
   local active = entry.active_run
   if active and not active.cancelled and not active.finishing and active.req.trigger == "edit" then
     active.cancelled = true
     if active.current_step and not active.current_step.exited then
-      active.current_step.kill()
+      if immediate_kill and entry.dying_steps then
+        entry.dying_steps[active.current_step] = true
+      end
+      active.current_step.kill(immediate_kill == true)
     end
   end
 end
@@ -2561,6 +3218,13 @@ end
 function M.set_state_listener(listener)
   state_listener = listener
 end
+
+warm_worker.set_state_listener(function(project_hash)
+  local entry = states[project_hash]
+  if entry then
+    notify_state_change(entry)
+  end
+end)
 
 ---Schedule a debounced single-flight build for a project, coalescing rapid triggers.
 ---@param project NuxifierProject
@@ -2590,8 +3254,10 @@ function M.schedule(project, req, on_done)
   entry.timer = timer
 
   if entry.active_run then
-    if (cfg.compiler and cfg.compiler.cancel_on_edit == true) or entry.pending_req.trigger ~= "edit" then
-      cancel_stale_draft_if_active(entry)
+    if should_cancel_active_draft(entry, cfg) then
+      local fast_kill = (cfg.compiler and cfg.compiler.double_buffer_build == true)
+        and (entry.pending_req.trigger == "edit")
+      cancel_stale_draft_if_active(entry, fast_kill)
     end
   else
     entry.state = "debouncing"
@@ -2600,6 +3266,9 @@ function M.schedule(project, req, on_done)
   end
 
   local base_delay = math.max(0, cfg.debounce_ms or 0)
+  if type(req) == "table" and type(req.delay_ms) == "number" and req.delay_ms >= 0 then
+    base_delay = math.min(base_delay, req.delay_ms)
+  end
   local delay_ms = base_delay
   local max_debounce = cfg.max_debounce_ms or 0
   if max_debounce > 0 then
@@ -2643,8 +3312,10 @@ function M.run_now(project, req, on_done)
   end
 
   if entry.active_run then
-    if (cfg.compiler and cfg.compiler.cancel_on_edit == true) or entry.pending_req.trigger ~= "edit" then
-      cancel_stale_draft_if_active(entry)
+    if should_cancel_active_draft(entry, cfg) then
+      local fast_kill = (cfg.compiler and cfg.compiler.double_buffer_build == true)
+        and (entry.pending_req.trigger == "edit")
+      cancel_stale_draft_if_active(entry, fast_kill)
     end
     return
   end
@@ -2656,6 +3327,7 @@ end
 ---@param project_hash string
 ---@return boolean cancelled
 function M.cancel(project_hash)
+  warm_worker.stop(project_hash)
   local entry = states[project_hash]
   if not entry then
     return false
@@ -2725,6 +3397,7 @@ end
 
 ---Synchronously terminate all active compiler process groups (intended for VimLeavePre before exit cleanup).
 function M.shutdown()
+  warm_worker.shutdown()
   local pids = {}
   for _, entry in pairs(states) do
     local step = entry.active_run and entry.active_run.current_step or nil
@@ -2797,8 +3470,10 @@ end
 ---Reset all compiler queue state and cancel active jobs (intended for tests).
 function M.reset()
   M.cancel_all()
+  warm_worker.reset()
   states = {}
   preamble.reset()
+  partial.reset()
   parser.clear_diagnostics()
   if type(state_listener) == "function" then
     pcall(state_listener, nil, nil)

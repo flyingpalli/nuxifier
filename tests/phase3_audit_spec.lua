@@ -393,7 +393,7 @@ describe("Phase 3 audit regressions: preamble subfile quarantine and spaced myla
       }
       write_lines(main_tex, main_lines)
 
-      local cfg = nuxifier.setup({})
+      local cfg = nuxifier.setup({ preamble = { mode = "auto" } })
       local proj = {
         root_dir = proj_dir,
         main_tex = main_tex,
@@ -1017,6 +1017,7 @@ describe("Phase 3 audit regressions: viewer race, shortcuts, inverse search, Vim
       nuxifier.setup({
         preamble = { enabled = false },
         compiler = { bib_tool = "none", sync_pdf_to_root = false },
+        warm_worker = { enabled = false },
         viewer = { name = "none" },
       })
 

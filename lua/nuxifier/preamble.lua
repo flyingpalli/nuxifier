@@ -13,6 +13,10 @@ local shadow = require("nuxifier.shadow")
 ---@field tail_lines string[] Preamble lines executed dynamically on each compile.
 ---@field dependencies string[] Resolved local \input, \include, .sty, and .cls file paths.
 ---@field fmt_path string | nil Target .fmt path inside ws.fmt_dir.
+---@field strategy "mylatexformat" | "native" | nil Preferred dump strategy for this plan.
+---@field optimistic_split_line integer | nil Native fallback split line quarantining only hard-unsafe packages.
+---@field conservative_split_line integer | nil Native fallback split line quarantining all unsafe_packages.
+---@field has_user_endofdump boolean | nil True if the source preamble contains an explicit \endofdump command.
 
 ---@class NuxifierFormatResult
 ---@field ok boolean
@@ -23,6 +27,7 @@ local shadow = require("nuxifier.shadow")
 ---@field err string | nil
 ---@field cancelled boolean | nil
 ---@field skip_padding boolean | nil
+---@field effective_split_line integer | nil
 
 local M = {}
 
@@ -31,14 +36,27 @@ local FILE_MODE = 420 -- 0644
 local MAX_DEPENDENCY_FILES = 512
 local VERSION_PROBE_TIMEOUT_MS = 2000
 
+---Packages that reliably break native `\dump` (even when `optimistic_dump` is enabled).
+---@type table<string, boolean>
+local HARD_UNSAFE_SET = {
+  biblatex = true,
+  minted = true,
+}
+
 ---@type table<string, table<string, string>>
 local poisoned = {}
 
 ---@type table<string, table<string, string>>
 local verified_fmts = {}
 
+---@type table<string, table<string, { kind: "native", split_line: integer, fmt_path: string }>>
+local smart_fallback_strategy = {}
+
 ---@type table<string, { sig: string, version: string }>
 local engine_version_cache = {}
+
+---@type table<string, { preamble_sig: string, dep_sigs: table<string, string>, plan: NuxifierPreamblePlan }>
+local plan_cache = {}
 
 ---@type boolean | nil
 local mylatexformat_available = nil
@@ -857,11 +875,56 @@ local function find_first_unsafe_line(lines, document_line, unsafe_packages, roo
   return first_line
 end
 
+---Find the first uncommented `\endofdump` command in lines `1 .. (document_line - 1)`.
+---@param lines string[]
+---@param document_line integer
+---@return integer | nil
+local function find_user_endofdump_line(lines, document_line)
+  for i = 1, document_line - 1 do
+    local code = strip_tex_comment((lines[i] or ""):gsub("\r$", ""))
+    local s = code:find("\\endofdump%f[%A]")
+    if s and not is_escaped_backslash(code, s) then
+      return i
+    end
+  end
+  return nil
+end
+
+---Count non-blank, non-comment TeX lines in `lines[1..limit]`.
+---@param lines string[]
+---@param limit integer | nil
+---@return integer
+local function count_non_comment_lines(lines, limit)
+  local count = 0
+  local n = limit or #lines
+  for i = 1, math.min(#lines, n) do
+    local code = vim.trim(strip_tex_comment((lines[i] or ""):gsub("\r$", "")))
+    if code ~= "" then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+---Filter `unsafe_packages` down to packages in `HARD_UNSAFE_SET`.
+---@param unsafe_packages string[] | nil
+---@return string[]
+local function filter_hard_unsafe_packages(unsafe_packages)
+  local out = {}
+  for _, pkg in ipairs(unsafe_packages or {}) do
+    local trimmed = vim.trim(pkg)
+    if HARD_UNSAFE_SET[trimmed] then
+      table.insert(out, trimmed)
+    end
+  end
+  return out
+end
+
 ---Perform pure-Lua structural preamble analysis without invoking external subprocesses.
 ---@param project NuxifierProject
 ---@param lines string[]
 ---@param cfg NuxifierConfig
----@return { supported: boolean, reason: string | nil, split_line: integer, document_line: integer, dumped_lines: string[], tail_lines: string[] }
+---@return { supported: boolean, reason: string | nil, split_line: integer, document_line: integer, dumped_lines: string[], tail_lines: string[], strategy: "mylatexformat" | "native" | nil, optimistic_split_line: integer | nil, conservative_split_line: integer | nil, has_user_endofdump: boolean }
 local function analyze_structure(project, lines, cfg)
   local preamble_cfg = cfg.preamble
   local src_lines = lines or {}
@@ -877,6 +940,10 @@ local function analyze_structure(project, lines, cfg)
       document_line = document_line or 0,
       dumped_lines = {},
       tail_lines = {},
+      strategy = nil,
+      optimistic_split_line = nil,
+      conservative_split_line = nil,
+      has_user_endofdump = false,
     }
   end
 
@@ -907,20 +974,28 @@ local function analyze_structure(project, lines, cfg)
     end
   end
 
-  -- Determine split_line: explicit marker first (auto mode), else automatic quarantine prefix split.
-  local split_line = document_line
-  if preamble_cfg.mode ~= "mylatexformat" then
-    local marker_line = nil
-    local marker = preamble_cfg.marker or ""
-    if marker ~= "" then
-      for i = 1, document_line - 1 do
-        if matches_marker(src_lines[i], marker) then
-          marker_line = i
-          break
-        end
+  local marker_line = nil
+  local marker = preamble_cfg.marker or ""
+  if marker ~= "" then
+    for i = 1, document_line - 1 do
+      if matches_marker(src_lines[i], marker) then
+        marker_line = i
+        break
       end
     end
+  end
 
+  local user_endofdump_line = find_user_endofdump_line(src_lines, document_line)
+  local mode = preamble_cfg.mode or "smart"
+  local split_line = document_line
+  local dumped_end
+  local strategy
+  local optimistic_split_line = nil
+  local conservative_split_line = nil
+  local has_user_endofdump = false
+
+  if mode == "auto" then
+    strategy = "native"
     if marker_line then
       split_line = marker_line + 1
     else
@@ -929,10 +1004,51 @@ local function analyze_structure(project, lines, cfg)
         split_line = unsafe_line
       end
     end
+    dumped_end = split_line - 1
+  elseif mode == "mylatexformat" then
+    strategy = "mylatexformat"
+    if user_endofdump_line then
+      has_user_endofdump = true
+      split_line = user_endofdump_line + 1
+      dumped_end = user_endofdump_line - 1
+    else
+      split_line = document_line
+      dumped_end = document_line - 1
+    end
+    conservative_split_line =
+      find_first_unsafe_line(src_lines, document_line, preamble_cfg.unsafe_packages, project.root_dir)
+      or document_line
+  else
+    -- mode == "smart": respect explicit user marker via native \dump; otherwise prefer mylatexformat
+    -- with automatic fallback to optimistic and conservative native prefix-split dumps.
+    if marker_line then
+      strategy = "native"
+      split_line = marker_line + 1
+      dumped_end = split_line - 1
+    else
+      strategy = "mylatexformat"
+      if user_endofdump_line then
+        has_user_endofdump = true
+        split_line = user_endofdump_line + 1
+        dumped_end = user_endofdump_line - 1
+      else
+        split_line = document_line
+        dumped_end = document_line - 1
+      end
+      conservative_split_line =
+        find_first_unsafe_line(src_lines, document_line, preamble_cfg.unsafe_packages, project.root_dir)
+        or document_line
+      if preamble_cfg.optimistic_dump ~= false then
+        local hard_unsafe = filter_hard_unsafe_packages(preamble_cfg.unsafe_packages)
+        optimistic_split_line =
+          find_first_unsafe_line(src_lines, document_line, hard_unsafe, project.root_dir)
+          or document_line
+      end
+    end
   end
 
   local dumped_lines = {}
-  for i = 1, split_line - 1 do
+  for i = 1, dumped_end do
     table.insert(dumped_lines, src_lines[i])
   end
 
@@ -941,14 +1057,7 @@ local function analyze_structure(project, lines, cfg)
     table.insert(tail_lines, src_lines[i])
   end
 
-  local non_comment_count = 0
-  for _, line in ipairs(dumped_lines) do
-    local code = vim.trim(strip_tex_comment((line or ""):gsub("\r$", "")))
-    if code ~= "" then
-      non_comment_count = non_comment_count + 1
-    end
-  end
-
+  local non_comment_count = count_non_comment_lines(dumped_lines)
   local min_safe = preamble_cfg.min_safe_lines or 1
   if #dumped_lines == 0 or non_comment_count == 0 or non_comment_count < min_safe then
     return reject(
@@ -964,6 +1073,10 @@ local function analyze_structure(project, lines, cfg)
     document_line = document_line,
     dumped_lines = dumped_lines,
     tail_lines = tail_lines,
+    strategy = strategy,
+    optimistic_split_line = optimistic_split_line,
+    conservative_split_line = conservative_split_line,
+    has_user_endofdump = has_user_endofdump,
   }
 end
 
@@ -1114,8 +1227,28 @@ end
 ---@param mode NuxifierPreambleMode | nil
 ---@return string
 function M.resolve_fmt_path(ws, project, preamble_hash, mode)
-  local bucket = (mode == "mylatexformat") and (preamble_hash .. "-mylatexformat") or preamble_hash
+  local bucket = (mode == "mylatexformat" or mode == "smart") and (preamble_hash .. "-mylatexformat")
+    or preamble_hash
   return normalize_abs(vim.fs.joinpath(ws.fmt_dir, bucket, project.jobname .. ".fmt"))
+end
+
+---Resolve the active `.fmt` path for a concrete preamble plan (accounting for any recorded smart fallback).
+---@param ws NuxifierWorkspace
+---@param project NuxifierProject
+---@param plan NuxifierPreamblePlan
+---@param cfg NuxifierConfig | nil
+---@return string
+function M.resolve_active_fmt_path(ws, project, plan, cfg)
+  if plan and plan.hash and project and project.project_hash then
+    local proj_fb = smart_fallback_strategy[project.project_hash]
+    local rec = proj_fb and proj_fb[plan.hash] or nil
+    if rec and type(rec.fmt_path) == "string" and rec.fmt_path ~= "" then
+      return rec.fmt_path
+    end
+  end
+  local resolved_cfg = cfg or config.get()
+  local mode = (plan and plan.strategy == "native") and "auto" or (resolved_cfg.preamble and resolved_cfg.preamble.mode)
+  return M.resolve_fmt_path(ws, project, plan.hash, mode)
 end
 
 ---Recursively collect local \input files and local .sty/.cls files referenced in the preamble.
@@ -1222,6 +1355,87 @@ function M.compute_hash(engine, dumped_lines, dependencies)
   return sha256_chunks(chunks)
 end
 
+---Compute a fast change signature for a dependency file (buffer tick if dirty, else disk stat).
+---@param abs_path string
+---@return string
+local function dep_change_signature(abs_path)
+  local norm = normalize_abs(abs_path)
+  local bufnr = find_loaded_buf(norm)
+  if bufnr and vim.bo[bufnr].modified then
+    return "buf:" .. tostring(bufnr) .. ":" .. tostring(vim.api.nvim_buf_get_changedtick(bufnr))
+  end
+  local st = vim.uv.fs_stat(norm)
+  if st and st.type == "file" then
+    local sec = st.mtime and st.mtime.sec or 0
+    local nsec = st.mtime and st.mtime.nsec or 0
+    return string.format("disk:%d:%d:%d:%d", st.size or 0, sec, nsec, st.ino or 0)
+  end
+  if bufnr then
+    return "cleanbuf:" .. tostring(bufnr) .. ":" .. tostring(vim.api.nvim_buf_get_changedtick(bufnr))
+  end
+  return "missing"
+end
+
+---Extract the raw preamble text (lines 1 .. document_line) for fast cache key comparison.
+---@param lines string[]
+---@return string
+local function raw_preamble_signature(lines)
+  local parts = {}
+  for i = 1, #(lines or {}) do
+    local line = lines[i] or ""
+    parts[i] = line
+    if line:find("\\begin", 1, true) and strip_tex_comment(line:gsub("\r$", "")):find("\\begin%s*{%s*document%s*}") then
+      break
+    end
+  end
+  return table.concat(parts, "\n")
+end
+
+---Build a cache key covering project and preamble configuration knobs.
+---@param project NuxifierProject
+---@param cfg NuxifierConfig
+---@return string
+local function make_plan_cache_key(project, cfg)
+  local pcfg = cfg.preamble or {}
+  local base_root = shadow.resolve_base_dir(cfg)
+  return table.concat({
+    tostring(project.project_hash or ""),
+    tostring(project.root_dir or ""),
+    tostring(project.jobname or ""),
+    tostring(project.engine or ""),
+    tostring(base_root),
+    tostring(pcfg.enabled),
+    tostring(pcfg.mode),
+    tostring(pcfg.optimistic_dump ~= false),
+    tostring(pcfg.marker or ""),
+    tostring(pcfg.min_safe_lines or 1),
+    table.concat(pcfg.unsafe_classes or {}, ","),
+    table.concat(pcfg.unsafe_packages or {}, ","),
+  }, "\0")
+end
+
+---Look up a valid cached preamble plan for `(project, lines, cfg)`.
+---@param project NuxifierProject
+---@param lines string[]
+---@param cfg NuxifierConfig
+---@return NuxifierPreamblePlan | nil
+---@return string cache_key
+---@return string preamble_sig
+local function lookup_cached_plan(project, lines, cfg)
+  local cache_key = make_plan_cache_key(project, cfg)
+  local preamble_sig = raw_preamble_signature(lines)
+  local cached = plan_cache[cache_key]
+  if not cached or cached.preamble_sig ~= preamble_sig then
+    return nil, cache_key, preamble_sig
+  end
+  for dep_path, old_sig in pairs(cached.dep_sigs) do
+    if dep_change_signature(dep_path) ~= old_sig then
+      return nil, cache_key, preamble_sig
+    end
+  end
+  return vim.deepcopy(cached.plan), cache_key, preamble_sig
+end
+
 ---Analyze a document preamble and compute a safe prefix-split dump plan.
 ---@param project NuxifierProject
 ---@param lines string[]
@@ -1229,10 +1443,15 @@ end
 ---@return NuxifierPreamblePlan
 function M.analyze(project, lines, cfg)
   local resolved_cfg = cfg or config.get()
+  local hit, cache_key, preamble_sig = lookup_cached_plan(project, lines, resolved_cfg)
+  if hit then
+    return hit
+  end
+
   local structure = analyze_structure(project, lines, resolved_cfg)
   if not structure.supported then
     ---@type NuxifierPreamblePlan
-    return {
+    local unsup = {
       supported = false,
       reason = structure.reason,
       hash = nil,
@@ -1243,18 +1462,24 @@ function M.analyze(project, lines, cfg)
       dependencies = {},
       fmt_path = nil,
     }
+    plan_cache[cache_key] = {
+      preamble_sig = preamble_sig,
+      dep_sigs = {},
+      plan = vim.deepcopy(unsup),
+    }
+    return unsup
   end
 
   local dependencies = M.collect_dependencies(project.root_dir, structure.dumped_lines)
   local hash = M.compute_hash(project.engine, structure.dumped_lines, dependencies)
   local base_root = shadow.resolve_base_dir(resolved_cfg)
-  local bucket = (resolved_cfg.preamble.mode == "mylatexformat") and (hash .. "-mylatexformat") or hash
+  local bucket = (structure.strategy == "mylatexformat") and (hash .. "-mylatexformat") or hash
   local fmt_path = normalize_abs(
     vim.fs.joinpath(base_root, project.project_hash, "fmt", bucket, project.jobname .. ".fmt")
   )
 
   ---@type NuxifierPreamblePlan
-  return {
+  local plan = {
     supported = true,
     reason = nil,
     hash = hash,
@@ -1264,7 +1489,21 @@ function M.analyze(project, lines, cfg)
     tail_lines = structure.tail_lines,
     dependencies = dependencies,
     fmt_path = fmt_path,
+    strategy = structure.strategy,
+    optimistic_split_line = structure.optimistic_split_line,
+    conservative_split_line = structure.conservative_split_line,
+    has_user_endofdump = structure.has_user_endofdump,
   }
+  local dep_sigs = {}
+  for _, dep in ipairs(dependencies) do
+    dep_sigs[dep] = dep_change_signature(dep)
+  end
+  plan_cache[cache_key] = {
+    preamble_sig = preamble_sig,
+    dep_sigs = dep_sigs,
+    plan = vim.deepcopy(plan),
+  }
+  return plan
 end
 
 ---Asynchronously warm engine version metadata (if eligible) and compute a preamble plan.
@@ -1274,6 +1513,14 @@ end
 ---@param on_done fun(plan: NuxifierPreamblePlan)
 function M.analyze_async(project, lines, cfg, on_done)
   local resolved_cfg = cfg or config.get()
+  local hit = lookup_cached_plan(project, lines, resolved_cfg)
+  if hit then
+    vim.schedule(function()
+      on_done(hit)
+    end)
+    return
+  end
+
   local structure = analyze_structure(project, lines, resolved_cfg)
   if not structure.supported then
     local unsupported_plan = {
@@ -1323,6 +1570,41 @@ function M.build_shadow_main(lines, plan)
   return out
 end
 
+---Produce shadow main.tex lines for a `mylatexformat` draft run, injecting `\endofdump<draft_prefix>` on line `split_line - 1`
+---while keeping exact 1-to-1 line numbers for lines `split_line .. #lines`.
+---@param lines string[]
+---@param plan NuxifierPreamblePlan
+---@param draft_prefix string
+---@return string[] | nil
+function M.build_mylatexformat_draft_main(lines, plan, draft_prefix)
+  if
+    type(lines) ~= "table"
+    or not plan
+    or not plan.supported
+    or type(plan.split_line) ~= "number"
+    or plan.split_line < 2
+    or type(draft_prefix) ~= "string"
+    or draft_prefix == ""
+  then
+    return nil
+  end
+
+  local split = math.min(plan.split_line, #lines + 1)
+  if split < 2 then
+    return nil
+  end
+
+  local out = {}
+  for i = 1, split - 2 do
+    out[i] = "%"
+  end
+  out[split - 1] = "\\endofdump" .. draft_prefix
+  for i = split, #lines do
+    out[i] = lines[i]
+  end
+  return out
+end
+
 ---Ensure the planned .fmt file exists in ws.fmt_dir, dumping asynchronously via pdftex -ini if needed.
 ---@param project NuxifierProject
 ---@param ws NuxifierWorkspace
@@ -1364,12 +1646,7 @@ function M.ensure_format(project, ws, plan, cfg, on_done)
   end
 
   local mode = resolved_cfg.preamble.mode
-  local fmt_path = M.resolve_fmt_path(ws, project, plan.hash, mode)
-  local fmt_subdir = vim.fs.dirname(fmt_path)
-  local log_path = vim.fs.joinpath(fmt_subdir, project.jobname .. ".log")
-  local dump_tex_final = vim.fs.joinpath(fmt_subdir, "dump_preamble.tex")
-  plan.fmt_path = fmt_path
-
+  local min_safe = (resolved_cfg.preamble and resolved_cfg.preamble.min_safe_lines) or 1
   local grace_ms = (resolved_cfg.compiler and resolved_cfg.compiler.cancel_grace_ms) or 150
   local timeout_ms = (resolved_cfg.preamble and resolved_cfg.preamble.dump_timeout_ms) or 20000
 
@@ -1451,278 +1728,89 @@ function M.ensure_format(project, ws, plan, cfg, on_done)
     on_done(res)
   end
 
-  local function spawn_dump(use_mylatexformat)
-    if handle.cancelled then
-      complete({
-        ok = false,
-        fmt_path = nil,
-        cached = false,
-        duration_ms = 0,
-        log_path = nil,
-        err = "cancelled",
-        cancelled = true,
-      })
-      return
+  ---@param split_line integer
+  ---@return string[] | nil
+  local function slice_dumped_prefix(split_line)
+    if type(split_line) ~= "number" or split_line <= 1 then
+      return nil
     end
-
-    if vim.fn.executable("pdftex") ~= 1 then
-      local err_msg = "pdftex executable not found in PATH"
-      M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-      complete({
-        ok = false,
-        fmt_path = nil,
-        cached = false,
-        duration_ms = 0,
-        log_path = nil,
-        err = err_msg,
-      })
-      return
+    local src = plan.dumped_lines or {}
+    local limit = math.min(split_line - 1, #src)
+    if limit < 1 then
+      return nil
     end
-
-    local ok_dir, dir_err = mkdir_p(fmt_subdir)
-    if not ok_dir then
-      local err_msg = tostring(dir_err)
-      M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-      complete({
-        ok = false,
-        fmt_path = nil,
-        cached = false,
-        duration_ms = 0,
-        log_path = nil,
-        err = err_msg,
-      })
-      return
+    local prefix = {}
+    for i = 1, limit do
+      prefix[i] = src[i]
     end
-
-    -- Dump in a staging subdir with the real -jobname so partial/failed dumps never leak into fmt_path.
-    tmp_dump_seq = tmp_dump_seq + 1
-    local stage_dir = vim.fs.joinpath(fmt_subdir, string.format(".dump.tmp.%d.%d", vim.fn.getpid(), tmp_dump_seq))
-    local ok_stage, stage_err = mkdir_p(stage_dir)
-    if not ok_stage then
-      local err_msg = tostring(stage_err)
-      M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-      complete({
-        ok = false,
-        fmt_path = nil,
-        cached = false,
-        duration_ms = 0,
-        log_path = nil,
-        err = err_msg,
-      })
-      return
+    if count_non_comment_lines(prefix) < min_safe then
+      return nil
     end
-
-    local stage_dump_tex = vim.fs.joinpath(stage_dir, "dump_preamble.tex")
-    local stage_fmt = vim.fs.joinpath(stage_dir, project.jobname .. ".fmt")
-    local stage_log = vim.fs.joinpath(stage_dir, project.jobname .. ".log")
-
-    local function run_initex()
-      if handle.cancelled then
-        rm_rf(stage_dir)
-        complete({
-          ok = false,
-          fmt_path = nil,
-          cached = false,
-          duration_ms = 0,
-          log_path = nil,
-          err = "cancelled",
-          cancelled = true,
-        })
-        return
-      end
-
-      local cmd = {
-        "pdftex",
-        "-ini",
-        "-interaction=nonstopmode",
-        "-halt-on-error",
-      }
-      if resolved_cfg.compiler and resolved_cfg.compiler.shell_escape then
-        table.insert(cmd, "-shell-escape")
-      end
-      table.insert(cmd, "-jobname=" .. project.jobname)
-      table.insert(cmd, "&pdflatex")
-      if use_mylatexformat then
-        local main_norm = normalize_abs(project.main_tex)
-        local main_input = (ws.shadowed_files and ws.shadowed_files[main_norm]) or project.main_tex
-        table.insert(cmd, "mylatexformat.ltx")
-        if main_input:find("%s") and not (vim.startswith(main_input, '"') and vim.endswith(main_input, '"')) then
-          table.insert(cmd, '"' .. main_input .. '"')
-        else
-          table.insert(cmd, main_input)
-        end
-      else
-        table.insert(cmd, "dump_preamble.tex")
-      end
-
-      local env = shadow.build_env(ws)
-      local ok_spawn, proc_or_err = pcall(vim.system, cmd, {
-        cwd = stage_dir,
-        env = env,
-        text = true,
-        detach = true,
-      }, function(res)
-        handle.exited = true
-        close_handle(handle.grace_timer)
-        handle.grace_timer = nil
-        close_handle(handle.timeout_timer)
-        handle.timeout_timer = nil
-
-        vim.schedule(function()
-          -- Preserve dump_preamble.tex and log for diagnostics even on failure.
-          if vim.uv.fs_stat(stage_dump_tex) ~= nil then
-            vim.uv.fs_rename(stage_dump_tex, dump_tex_final)
-          end
-          local final_log = nil
-          if vim.uv.fs_stat(stage_log) ~= nil then
-            if vim.uv.fs_rename(stage_log, log_path) then
-              final_log = log_path
-            end
-          end
-
-          if handle.cancelled then
-            rm_rf(stage_dir)
-            complete({
-              ok = false,
-              fmt_path = nil,
-              cached = false,
-              duration_ms = 0,
-              log_path = final_log,
-              err = "cancelled",
-              cancelled = true,
-            })
-            return
-          end
-
-          if handle.timed_out then
-            rm_rf(stage_dir)
-            local err_msg = string.format("pdftex -ini timed out after %d ms", timeout_ms)
-            M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-            complete({
-              ok = false,
-              fmt_path = nil,
-              cached = false,
-              duration_ms = 0,
-              log_path = final_log,
-              err = err_msg,
-            })
-            return
-          end
-
-          local code = (res and res.code ~= nil) and res.code or -1
-          local st_fmt = vim.uv.fs_stat(stage_fmt)
-          if code ~= 0 or not st_fmt or st_fmt.type ~= "file" or st_fmt.size <= 0 then
-            rm_rf(stage_dir)
-            local err_msg = string.format("pdftex -ini failed with exit code %d", code)
-            M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-            complete({
-              ok = false,
-              fmt_path = nil,
-              cached = false,
-              duration_ms = 0,
-              log_path = final_log,
-              err = err_msg,
-            })
-            return
-          end
-
-          local ren_ok, ren_err = vim.uv.fs_rename(stage_fmt, fmt_path)
-          rm_rf(stage_dir)
-          if not ren_ok then
-            local err_msg = "failed to promote .fmt file: " .. tostring(ren_err)
-            M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-            complete({
-              ok = false,
-              fmt_path = nil,
-              cached = false,
-              duration_ms = 0,
-              log_path = final_log,
-              err = err_msg,
-            })
-            return
-          end
-
-          complete({
-            ok = true,
-            fmt_path = fmt_path,
-            cached = false,
-            duration_ms = 0,
-            log_path = final_log,
-            err = nil,
-            skip_padding = use_mylatexformat,
-          })
-        end)
-      end)
-
-      if not ok_spawn then
-        rm_rf(stage_dir)
-        local err_msg = "failed to spawn pdftex -ini: " .. tostring(proc_or_err)
-        M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-        vim.schedule(function()
-          complete({
-            ok = false,
-            fmt_path = nil,
-            cached = false,
-            duration_ms = 0,
-            log_path = nil,
-            err = err_msg,
-          })
-        end)
-        return
-      end
-
-      handle.pid = proc_or_err.pid
-
-      if type(timeout_ms) == "number" and timeout_ms > 0 then
-        local ttimer = vim.uv.new_timer()
-        if ttimer then
-          handle.timeout_timer = ttimer
-          ttimer:start(timeout_ms, 0, function()
-            close_handle(ttimer)
-            if handle.timeout_timer == ttimer then
-              handle.timeout_timer = nil
-            end
-            if not handle.exited then
-              handle.timed_out = true
-              kill_process_group()
-            end
-          end)
-        end
-      end
-
-      if handle.cancelled and not handle.exited then
-        kill_process_group()
-      end
-    end
-
-    if use_mylatexformat then
-      run_initex()
-      return
-    end
-
-    local dump_content = table.concat(plan.dumped_lines or {}, "\n") .. "\n\\dump\n"
-    write_file_async(stage_dump_tex, dump_content, function(write_ok, write_err)
-      if not write_ok then
-        rm_rf(stage_dir)
-        local err_msg = tostring(write_err)
-        M.mark_poisoned(project.project_hash, plan.hash, err_msg)
-        complete({
-          ok = false,
-          fmt_path = nil,
-          cached = false,
-          duration_ms = 0,
-          log_path = nil,
-          err = err_msg,
-        })
-        return
-      end
-      run_initex()
-    end)
+    return prefix
   end
 
-  local function check_cache_or_dump(use_mylatexformat)
-    vim.uv.fs_stat(fmt_path, function(st_err, st)
-      vim.schedule(function()
+  ---@param attempt { kind: "mylatexformat" | "native", split_line: integer, dumped_lines: string[], fmt_path: string, is_fallback: boolean | nil }
+  local function record_fallback_if_needed(attempt)
+    if attempt.is_fallback and attempt.kind == "native" then
+      smart_fallback_strategy[project.project_hash] = smart_fallback_strategy[project.project_hash] or {}
+      smart_fallback_strategy[project.project_hash][plan.hash] = {
+        kind = "native",
+        split_line = attempt.split_line,
+        fmt_path = attempt.fmt_path,
+      }
+    end
+  end
+
+  ---@param attempts { kind: "mylatexformat" | "native", split_line: integer, dumped_lines: string[], fmt_path: string, is_fallback: boolean | nil }[]
+  local function run_attempts(attempts)
+    if #attempts == 0 then
+      local err_msg = "no valid preamble dump strategy available"
+      M.mark_poisoned(project.project_hash, plan.hash, err_msg)
+      complete({
+        ok = false,
+        fmt_path = nil,
+        cached = false,
+        duration_ms = 0,
+        log_path = nil,
+        err = err_msg,
+      })
+      return
+    end
+
+    local try_attempt
+
+    ---@param idx integer
+    try_attempt = function(idx)
+      local attempt = attempts[idx]
+      local is_last = (idx >= #attempts)
+      local use_mylatexformat = (attempt.kind == "mylatexformat")
+      local fmt_path = attempt.fmt_path
+      local fmt_subdir = vim.fs.dirname(fmt_path)
+      local log_path = vim.fs.joinpath(fmt_subdir, project.jobname .. ".log")
+      local dump_filename = use_mylatexformat and "dump_mlf.tex" or "dump_preamble.tex"
+      local dump_tex_final = vim.fs.joinpath(fmt_subdir, dump_filename)
+      plan.fmt_path = fmt_path
+
+      local function fail_attempt(err_msg, final_log)
+        if not is_last and not handle.cancelled and not handle.timed_out then
+          handle.exited = false
+          handle.kill_initiated = false
+          handle.pid = nil
+          try_attempt(idx + 1)
+          return
+        end
+        M.mark_poisoned(project.project_hash, plan.hash, err_msg)
+        complete({
+          ok = false,
+          fmt_path = nil,
+          cached = false,
+          duration_ms = 0,
+          log_path = final_log,
+          err = err_msg,
+        })
+      end
+
+      local function spawn_dump()
         if handle.cancelled then
           complete({
             ok = false,
@@ -1736,40 +1824,366 @@ function M.ensure_format(project, ws, plan, cfg, on_done)
           return
         end
 
-        if not st_err and st and st.type == "file" and st.size > 0 then
-          local log_st = vim.uv.fs_stat(log_path)
+        if vim.fn.executable("pdftex") ~= 1 then
+          local err_msg = "pdftex executable not found in PATH"
+          M.mark_poisoned(project.project_hash, plan.hash, err_msg)
           complete({
-            ok = true,
-            fmt_path = fmt_path,
-            cached = true,
+            ok = false,
+            fmt_path = nil,
+            cached = false,
             duration_ms = 0,
-            log_path = (log_st and log_st.type == "file") and log_path or nil,
-            err = nil,
-            skip_padding = use_mylatexformat,
+            log_path = nil,
+            err = err_msg,
           })
           return
         end
 
-        spawn_dump(use_mylatexformat)
+        local ok_dir, dir_err = mkdir_p(fmt_subdir)
+        if not ok_dir then
+          fail_attempt(tostring(dir_err), nil)
+          return
+        end
+
+        -- Dump in a staging subdir with the real -jobname so partial/failed dumps never leak into fmt_path.
+        tmp_dump_seq = tmp_dump_seq + 1
+        local stage_dir = vim.fs.joinpath(fmt_subdir, string.format(".dump.tmp.%d.%d", vim.fn.getpid(), tmp_dump_seq))
+        local ok_stage, stage_err = mkdir_p(stage_dir)
+        if not ok_stage then
+          fail_attempt(tostring(stage_err), nil)
+          return
+        end
+
+        local stage_dump_tex = vim.fs.joinpath(stage_dir, dump_filename)
+        local stage_fmt = vim.fs.joinpath(stage_dir, project.jobname .. ".fmt")
+        local stage_log = vim.fs.joinpath(stage_dir, project.jobname .. ".log")
+
+        local function run_initex()
+          if handle.cancelled then
+            rm_rf(stage_dir)
+            complete({
+              ok = false,
+              fmt_path = nil,
+              cached = false,
+              duration_ms = 0,
+              log_path = nil,
+              err = "cancelled",
+              cancelled = true,
+            })
+            return
+          end
+
+          local cmd = {
+            "pdftex",
+            "-ini",
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+          }
+          if resolved_cfg.compiler and resolved_cfg.compiler.shell_escape then
+            table.insert(cmd, "-shell-escape")
+          end
+          table.insert(cmd, "-jobname=" .. project.jobname)
+          table.insert(cmd, "&pdflatex")
+          if use_mylatexformat then
+            table.insert(cmd, "mylatexformat.ltx")
+            table.insert(cmd, dump_filename)
+          else
+            table.insert(cmd, dump_filename)
+          end
+
+          local env = shadow.build_env(ws)
+          local ok_spawn, proc_or_err = pcall(vim.system, cmd, {
+            cwd = stage_dir,
+            env = env,
+            text = true,
+            detach = true,
+          }, function(res)
+            handle.exited = true
+            close_handle(handle.grace_timer)
+            handle.grace_timer = nil
+            close_handle(handle.timeout_timer)
+            handle.timeout_timer = nil
+
+            vim.schedule(function()
+              -- Preserve dump source and log for diagnostics even on failure.
+              if vim.uv.fs_stat(stage_dump_tex) ~= nil then
+                vim.uv.fs_rename(stage_dump_tex, dump_tex_final)
+              end
+              local final_log = nil
+              if vim.uv.fs_stat(stage_log) ~= nil then
+                if vim.uv.fs_rename(stage_log, log_path) then
+                  final_log = log_path
+                end
+              end
+
+              if handle.cancelled then
+                rm_rf(stage_dir)
+                complete({
+                  ok = false,
+                  fmt_path = nil,
+                  cached = false,
+                  duration_ms = 0,
+                  log_path = final_log,
+                  err = "cancelled",
+                  cancelled = true,
+                })
+                return
+              end
+
+              if handle.timed_out then
+                rm_rf(stage_dir)
+                local err_msg = string.format("pdftex -ini timed out after %d ms", timeout_ms)
+                M.mark_poisoned(project.project_hash, plan.hash, err_msg)
+                complete({
+                  ok = false,
+                  fmt_path = nil,
+                  cached = false,
+                  duration_ms = 0,
+                  log_path = final_log,
+                  err = err_msg,
+                })
+                return
+              end
+
+              local code = (res and res.code ~= nil) and res.code or -1
+              local st_fmt = vim.uv.fs_stat(stage_fmt)
+              if code ~= 0 or not st_fmt or st_fmt.type ~= "file" or st_fmt.size <= 0 then
+                rm_rf(stage_dir)
+                fail_attempt(string.format("pdftex -ini failed with exit code %d", code), final_log)
+                return
+              end
+
+              local ren_ok, ren_err = vim.uv.fs_rename(stage_fmt, fmt_path)
+              rm_rf(stage_dir)
+              if not ren_ok then
+                fail_attempt("failed to promote .fmt file: " .. tostring(ren_err), final_log)
+                return
+              end
+
+              record_fallback_if_needed(attempt)
+              complete({
+                ok = true,
+                fmt_path = fmt_path,
+                cached = false,
+                duration_ms = 0,
+                log_path = final_log,
+                err = nil,
+                skip_padding = use_mylatexformat,
+                effective_split_line = attempt.split_line,
+              })
+            end)
+          end)
+
+          if not ok_spawn then
+            rm_rf(stage_dir)
+            local err_msg = "failed to spawn pdftex -ini: " .. tostring(proc_or_err)
+            vim.schedule(function()
+              fail_attempt(err_msg, nil)
+            end)
+            return
+          end
+
+          handle.pid = proc_or_err.pid
+
+          if type(timeout_ms) == "number" and timeout_ms > 0 then
+            local ttimer = vim.uv.new_timer()
+            if ttimer then
+              handle.timeout_timer = ttimer
+              ttimer:start(timeout_ms, 0, function()
+                close_handle(ttimer)
+                if handle.timeout_timer == ttimer then
+                  handle.timeout_timer = nil
+                end
+                if not handle.exited then
+                  handle.timed_out = true
+                  kill_process_group()
+                end
+              end)
+            end
+          end
+
+          if handle.cancelled and not handle.exited then
+            kill_process_group()
+          end
+        end
+
+        local dump_content
+        if use_mylatexformat then
+          dump_content = table.concat(attempt.dumped_lines or {}, "\n") .. "\n\\endofdump\n\\begin{document}\n\\end{document}\n"
+        else
+          dump_content = table.concat(attempt.dumped_lines or {}, "\n") .. "\n\\dump\n"
+        end
+
+        write_file_async(stage_dump_tex, dump_content, function(write_ok, write_err)
+          if not write_ok then
+            rm_rf(stage_dir)
+            fail_attempt(tostring(write_err), nil)
+            return
+          end
+          run_initex()
+        end)
+      end
+
+      vim.uv.fs_stat(fmt_path, function(st_err, st)
+        vim.schedule(function()
+          if handle.cancelled then
+            complete({
+              ok = false,
+              fmt_path = nil,
+              cached = false,
+              duration_ms = 0,
+              log_path = nil,
+              err = "cancelled",
+              cancelled = true,
+            })
+            return
+          end
+
+          if not st_err and st and st.type == "file" and st.size > 0 then
+            local log_st = vim.uv.fs_stat(log_path)
+            record_fallback_if_needed(attempt)
+            complete({
+              ok = true,
+              fmt_path = fmt_path,
+              cached = true,
+              duration_ms = 0,
+              log_path = (log_st and log_st.type == "file") and log_path or nil,
+              err = nil,
+              skip_padding = use_mylatexformat,
+              effective_split_line = attempt.split_line,
+            })
+            return
+          end
+
+          spawn_dump()
+        end)
       end)
-    end)
+    end
+
+    try_attempt(1)
   end
 
-  if mode == "mylatexformat" then
-    check_mylatexformat_async(function(avail)
-      if not avail then
-        -- Fall back cleanly to native prefix-split .fmt dumping if mylatexformat.ltx is unavailable.
-        fmt_path = M.resolve_fmt_path(ws, project, plan.hash, "auto")
-        fmt_subdir = vim.fs.dirname(fmt_path)
-        log_path = vim.fs.joinpath(fmt_subdir, project.jobname .. ".log")
-        dump_tex_final = vim.fs.joinpath(fmt_subdir, "dump_preamble.tex")
-        plan.fmt_path = fmt_path
-      end
-      check_cache_or_dump(avail)
-    end)
-  else
-    check_cache_or_dump(false)
+  local prefer_mlf = (plan.strategy == "mylatexformat")
+    or (plan.strategy == nil and (mode == "mylatexformat" or mode == "smart"))
+
+  if not prefer_mlf then
+    run_attempts({
+      {
+        kind = "native",
+        split_line = plan.split_line,
+        dumped_lines = plan.dumped_lines or {},
+        fmt_path = M.resolve_fmt_path(ws, project, plan.hash, "auto"),
+      },
+    })
+    return handle
   end
+
+  -- Reuse a previously chosen native fallback strategy for this (project, hash) during the session.
+  local proj_fb = smart_fallback_strategy[project.project_hash]
+  local recorded_fb = proj_fb and proj_fb[plan.hash] or nil
+  if recorded_fb and recorded_fb.kind == "native" then
+    local fb_lines = slice_dumped_prefix(recorded_fb.split_line)
+    if fb_lines then
+      run_attempts({
+        {
+          kind = "native",
+          split_line = recorded_fb.split_line,
+          dumped_lines = fb_lines,
+          fmt_path = recorded_fb.fmt_path,
+          is_fallback = true,
+        },
+      })
+      return handle
+    end
+  end
+
+  local mlf_fmt_path = M.resolve_fmt_path(ws, project, plan.hash, "mylatexformat")
+  local function build_mlf_and_fallback_attempts(avail)
+    local attempts = {}
+    if avail then
+      table.insert(attempts, {
+        kind = "mylatexformat",
+        split_line = plan.split_line,
+        dumped_lines = plan.dumped_lines or {},
+        fmt_path = mlf_fmt_path,
+      })
+    end
+
+    local seen_splits = {}
+    ---@param sp integer | nil
+    local function push_native_split(sp)
+      if type(sp) ~= "number" or seen_splits[sp] then
+        return
+      end
+      local prefix = slice_dumped_prefix(sp)
+      if not prefix then
+        return
+      end
+      seen_splits[sp] = true
+      local fb_bucket = plan.hash .. "-native-" .. tostring(sp)
+      table.insert(attempts, {
+        kind = "native",
+        split_line = sp,
+        dumped_lines = prefix,
+        fmt_path = normalize_abs(vim.fs.joinpath(ws.fmt_dir, fb_bucket, project.jobname .. ".fmt")),
+        is_fallback = true,
+      })
+    end
+
+    if mode == "smart" or not avail then
+      if mode == "smart" and resolved_cfg.preamble.optimistic_dump ~= false then
+        push_native_split(plan.optimistic_split_line)
+      end
+      push_native_split(plan.conservative_split_line)
+      if #attempts == 0 then
+        table.insert(attempts, {
+          kind = "native",
+          split_line = plan.split_line,
+          dumped_lines = plan.dumped_lines or {},
+          fmt_path = M.resolve_fmt_path(ws, project, plan.hash, "auto"),
+          is_fallback = true,
+        })
+      end
+    end
+    return attempts
+  end
+
+  -- Fast path: if mylatexformat .fmt is already cached on disk, skip kpsewhich probe completely.
+  vim.uv.fs_stat(mlf_fmt_path, function(st_err, st)
+    vim.schedule(function()
+      if handle.cancelled then
+        complete({
+          ok = false,
+          fmt_path = nil,
+          cached = false,
+          duration_ms = 0,
+          log_path = nil,
+          err = "cancelled",
+          cancelled = true,
+        })
+        return
+      end
+      if not st_err and st and st.type == "file" and st.size > 0 then
+        local log_path = vim.fs.joinpath(vim.fs.dirname(mlf_fmt_path), project.jobname .. ".log")
+        local log_st = vim.uv.fs_stat(log_path)
+        plan.fmt_path = mlf_fmt_path
+        complete({
+          ok = true,
+          fmt_path = mlf_fmt_path,
+          cached = true,
+          duration_ms = 0,
+          log_path = (log_st and log_st.type == "file") and log_path or nil,
+          err = nil,
+          skip_padding = true,
+          effective_split_line = plan.split_line,
+        })
+        return
+      end
+
+      check_mylatexformat_async(function(avail)
+        run_attempts(build_mlf_and_fallback_attempts(avail))
+      end)
+    end)
+  end)
 
   return handle
 end
@@ -1808,13 +2222,16 @@ end
 ---Clear poisoned preamble entries for a project (called by :NuxifierRebuildPreamble).
 ---@param project_hash string
 function M.clear_poison(project_hash)
+  plan_cache = {}
   if project_hash == nil then
     poisoned = {}
     verified_fmts = {}
+    smart_fallback_strategy = {}
     return
   end
   poisoned[project_hash] = nil
   verified_fmts[project_hash] = nil
+  smart_fallback_strategy[project_hash] = nil
 end
 
 ---Record that a specific `.fmt` file succeeded in a full compile pass for this session.
@@ -1855,6 +2272,8 @@ end
 ---@return boolean ok
 ---@return string | nil err
 function M.clear_cache(ws)
+  plan_cache = {}
+  smart_fallback_strategy = {}
   if type(ws) ~= "table" or type(ws.fmt_dir) ~= "string" or ws.fmt_dir == "" then
     return false, "nuxifier.preamble.clear_cache: invalid workspace"
   end
@@ -1878,6 +2297,8 @@ end
 function M.reset(clear_version_cache)
   poisoned = {}
   verified_fmts = {}
+  plan_cache = {}
+  smart_fallback_strategy = {}
   if clear_version_cache then
     engine_version_cache = {}
     mylatexformat_available = nil

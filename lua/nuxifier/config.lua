@@ -1,8 +1,8 @@
 ---@alias NuxifierEngine "auto" | "pdflatex" | "lualatex" | "xelatex"
 ---@alias NuxifierBibTool "auto" | "biber" | "bibtex" | "none"
----@alias NuxifierPreambleMode "auto" | "mylatexformat" | "off"
----@alias NuxifierPartialGranularity "auto" | "frame" | "subsection" | "section" | "chapter"
----@alias NuxifierViewerName "zathura" | "none" | string
+---@alias NuxifierPreambleMode "smart" | "auto" | "mylatexformat" | "off"
+---@alias NuxifierPartialGranularity "auto" | "viewport" | "paragraph" | "frame" | "subsection" | "section" | "chapter"
+---@alias NuxifierViewerName "zathura" | "sioyek" | "none" | string
 ---@alias NuxifierDbusTool "auto" | "gdbus" | "dbus-send"
 ---@alias NuxifierLogLevel "debug" | "info" | "warn" | "error"
 ---@alias NuxifierMathProtocol "auto" | "x11" | "kitty" | "kitty_unicode" | "iterm2" | "sixel" | "none"
@@ -11,13 +11,21 @@
 ---@alias NuxifierMathBorder "none" | "single" | "rounded" | "solid" | "double"
 ---@alias NuxifierMathPlaceholder "box" | "empty"
 
+---@alias NuxifierCancelOnEdit boolean | "adaptive"
+---@alias NuxifierDraftSynctex "uncompressed" | "off" | "compressed"
+
 ---@class NuxifierCompilerConfig
 ---@field engine NuxifierEngine
 ---@field extra_args string[]
 ---@field shell_escape boolean
 ---@field timeout_ms integer
 ---@field cancel_grace_ms integer
----@field cancel_on_edit boolean
+---@field cancel_on_edit NuxifierCancelOnEdit
+---@field cancel_age_ratio number
+---@field double_buffer_build boolean
+---@field draft_uncompressed_pdf boolean
+---@field draft_synctex NuxifierDraftSynctex
+---@field draft_nofiles boolean
 ---@field max_reruns integer
 ---@field bib_tool NuxifierBibTool
 ---@field sync_pdf_to_root boolean
@@ -25,6 +33,7 @@
 ---@class NuxifierPreambleConfig
 ---@field enabled boolean
 ---@field mode NuxifierPreambleMode
+---@field optimistic_dump boolean
 ---@field unsafe_classes string[]
 ---@field unsafe_packages string[]
 ---@field marker string
@@ -40,6 +49,10 @@
 
 ---@class NuxifierPartialConfig
 ---@field enabled boolean
+---@field auto_in_insert boolean
+---@field insert_granularity NuxifierPartialGranularity
+---@field viewport_margin_lines integer
+---@field full_build_idle_ms integer
 ---@field granularity NuxifierPartialGranularity
 ---@field full_build_on_save boolean
 ---@field import_main_aux boolean
@@ -48,11 +61,15 @@
 ---@field extra_args string[]
 ---@field dbus_tool NuxifierDbusTool
 
+---@class NuxifierSioyekConfig
+---@field extra_args string[]
+
 ---@class NuxifierViewerConfig
 ---@field name NuxifierViewerName
 ---@field auto_open boolean
 ---@field focus_on_open boolean Forwarded to viewer adapters as opts.focus (Zathura focus follows WM rules)
 ---@field zathura NuxifierZathuraConfig
+---@field sioyek NuxifierSioyekConfig
 
 ---@class NuxifierSynctexConfig
 ---@field enabled boolean
@@ -64,6 +81,7 @@
 ---@field show_warnings boolean
 ---@field show_hbox_warnings boolean
 ---@field update_in_insert boolean
+---@field parse_in_insert boolean
 
 ---@class NuxifierShortcutsConfig
 ---@field enabled boolean
@@ -99,9 +117,30 @@
 ---@field disable_cmp_in_math boolean
 ---@field x11_padding "auto" | integer[]
 
+---@class NuxifierWarmWorkerConfig
+---@field enabled boolean
+---@field preload_fonts boolean
+---@field preload_pdfxform boolean
+---@field engines string[]
+---@field boot_timeout_ms integer
+---@field idle_ttl_ms integer
+
+---@class NuxifierDraftIpcConfig
+---@field enabled boolean
+---@field dpi integer
+---@field max_pages integer
+---@field max_width_cols integer
+---@field max_height_rows integer
+---@field position NuxifierMathPosition
+---@field border NuxifierMathBorder
+---@field protocol NuxifierMathProtocol
+---@field debounce_ms integer
+
 ---@class NuxifierConfig
 ---@field auto_start boolean
 ---@field compile_in_insert boolean
+---@field smart_debounce boolean
+---@field debounce_boundary_ms integer
 ---@field debounce_ms integer
 ---@field max_debounce_ms integer
 ---@field log_level NuxifierLogLevel
@@ -109,6 +148,8 @@
 ---@field preamble NuxifierPreambleConfig
 ---@field shadow NuxifierShadowConfig
 ---@field partial NuxifierPartialConfig
+---@field warm_worker NuxifierWarmWorkerConfig
+---@field draft_ipc NuxifierDraftIpcConfig
 ---@field viewer NuxifierViewerConfig
 ---@field synctex NuxifierSynctexConfig
 ---@field diagnostics NuxifierDiagnosticsConfig
@@ -131,7 +172,9 @@ end
 ---@type NuxifierConfig
 M.defaults = {
   auto_start = false,
-  compile_in_insert = false,
+  compile_in_insert = true,
+  smart_debounce = true,
+  debounce_boundary_ms = 15,
   debounce_ms = 100,
   max_debounce_ms = 250,
   log_level = "warn",
@@ -146,14 +189,20 @@ M.defaults = {
     shell_escape = false,
     timeout_ms = 30000,
     cancel_grace_ms = 150,
-    cancel_on_edit = false,
+    cancel_on_edit = "adaptive",
+    cancel_age_ratio = 0.25,
+    double_buffer_build = true,
+    draft_uncompressed_pdf = true,
+    draft_synctex = "uncompressed",
+    draft_nofiles = true,
     max_reruns = 3,
     bib_tool = "auto",
     sync_pdf_to_root = true,
   },
   preamble = {
     enabled = true,
-    mode = "auto",
+    mode = "smart",
+    optimistic_dump = true,
     unsafe_classes = {
       "beamer",
       "standalone",
@@ -181,9 +230,32 @@ M.defaults = {
   },
   partial = {
     enabled = false,
+    auto_in_insert = true,
+    insert_granularity = "viewport",
+    viewport_margin_lines = 25,
+    full_build_idle_ms = 800,
     granularity = "auto",
     full_build_on_save = true,
     import_main_aux = true,
+  },
+  warm_worker = {
+    enabled = true,
+    preload_fonts = true,
+    preload_pdfxform = true,
+    engines = { "pdflatex", "lualatex", "xelatex" },
+    boot_timeout_ms = 15000,
+    idle_ttl_ms = 300000,
+  },
+  draft_ipc = {
+    enabled = true,
+    dpi = 160,
+    max_pages = 450,
+    max_width_cols = 80,
+    max_height_rows = 24,
+    position = "below",
+    border = "rounded",
+    protocol = "auto",
+    debounce_ms = 25,
   },
   viewer = {
     name = "zathura",
@@ -192,6 +264,9 @@ M.defaults = {
     zathura = {
       extra_args = {},
       dbus_tool = "auto",
+    },
+    sioyek = {
+      extra_args = {},
     },
   },
   synctex = {
@@ -204,6 +279,7 @@ M.defaults = {
     show_warnings = true,
     show_hbox_warnings = false,
     update_in_insert = false,
+    parse_in_insert = false,
   },
   shortcuts = {
     enabled = false,
@@ -329,6 +405,8 @@ function M.validate(cfg)
 
   check(check_type(cfg.auto_start, "boolean", "auto_start"))
   check(check_type(cfg.compile_in_insert, "boolean", "compile_in_insert"))
+  check(check_type(cfg.smart_debounce, "boolean", "smart_debounce"))
+  check(check_integer_min(cfg.debounce_boundary_ms, 0, "debounce_boundary_ms"))
   check(check_integer_min(cfg.debounce_ms, 0, "debounce_ms"))
   check(check_integer_min(cfg.max_debounce_ms, 0, "max_debounce_ms"))
   check(check_enum(cfg.log_level, { "debug", "info", "warn", "error" }, "log_level"))
@@ -337,6 +415,8 @@ function M.validate(cfg)
   check(check_type(cfg.preamble, "table", "preamble"))
   check(check_type(cfg.shadow, "table", "shadow"))
   check(check_type(cfg.partial, "table", "partial"))
+  check(check_type(cfg.warm_worker, "table", "warm_worker"))
+  check(check_type(cfg.draft_ipc, "table", "draft_ipc"))
   check(check_type(cfg.viewer, "table", "viewer"))
   check(check_type(cfg.synctex, "table", "synctex"))
   check(check_type(cfg.diagnostics, "table", "diagnostics"))
@@ -355,14 +435,38 @@ function M.validate(cfg)
   check(check_type(cfg.compiler.shell_escape, "boolean", "compiler.shell_escape"))
   check(check_integer_min(cfg.compiler.timeout_ms, 1000, "compiler.timeout_ms"))
   check(check_integer_min(cfg.compiler.cancel_grace_ms, 0, "compiler.cancel_grace_ms"))
-  check(check_type(cfg.compiler.cancel_on_edit, "boolean", "compiler.cancel_on_edit"))
+  if type(cfg.compiler.cancel_on_edit) ~= "boolean" and cfg.compiler.cancel_on_edit ~= "adaptive" then
+    check(
+      string.format(
+        "compiler.cancel_on_edit: expected boolean or 'adaptive', got %s",
+        tostring(cfg.compiler.cancel_on_edit)
+      )
+    )
+  end
+  if
+    type(cfg.compiler.cancel_age_ratio) ~= "number"
+    or cfg.compiler.cancel_age_ratio <= 0
+    or cfg.compiler.cancel_age_ratio > 1
+  then
+    check(
+      string.format(
+        "compiler.cancel_age_ratio: expected number in (0, 1], got %s",
+        tostring(cfg.compiler.cancel_age_ratio)
+      )
+    )
+  end
+  check(check_type(cfg.compiler.double_buffer_build, "boolean", "compiler.double_buffer_build"))
+  check(check_type(cfg.compiler.draft_uncompressed_pdf, "boolean", "compiler.draft_uncompressed_pdf"))
+  check(check_enum(cfg.compiler.draft_synctex, { "uncompressed", "off", "compressed" }, "compiler.draft_synctex"))
+  check(check_type(cfg.compiler.draft_nofiles, "boolean", "compiler.draft_nofiles"))
   check(check_integer_min(cfg.compiler.max_reruns, 0, "compiler.max_reruns"))
   check(check_enum(cfg.compiler.bib_tool, { "auto", "biber", "bibtex", "none" }, "compiler.bib_tool"))
   check(check_type(cfg.compiler.sync_pdf_to_root, "boolean", "compiler.sync_pdf_to_root"))
 
   -- preamble
   check(check_type(cfg.preamble.enabled, "boolean", "preamble.enabled"))
-  check(check_enum(cfg.preamble.mode, { "auto", "mylatexformat", "off" }, "preamble.mode"))
+  check(check_enum(cfg.preamble.mode, { "smart", "auto", "mylatexformat", "off" }, "preamble.mode"))
+  check(check_type(cfg.preamble.optimistic_dump, "boolean", "preamble.optimistic_dump"))
   check(check_string_list(cfg.preamble.unsafe_classes, "preamble.unsafe_classes"))
   check(check_string_list(cfg.preamble.unsafe_packages, "preamble.unsafe_packages"))
   check(check_type(cfg.preamble.marker, "string", "preamble.marker"))
@@ -379,21 +483,51 @@ function M.validate(cfg)
   check(check_type(cfg.shadow.cleanup_on_exit, "boolean", "shadow.cleanup_on_exit"))
 
   -- partial
+  local partial_granularities = { "auto", "viewport", "paragraph", "frame", "subsection", "section", "chapter" }
   check(check_type(cfg.partial.enabled, "boolean", "partial.enabled"))
-  check(
-    check_enum(
-      cfg.partial.granularity,
-      { "auto", "frame", "subsection", "section", "chapter" },
-      "partial.granularity"
-    )
-  )
+  check(check_type(cfg.partial.auto_in_insert, "boolean", "partial.auto_in_insert"))
+  check(check_enum(cfg.partial.insert_granularity, partial_granularities, "partial.insert_granularity"))
+  check(check_integer_min(cfg.partial.viewport_margin_lines, 0, "partial.viewport_margin_lines"))
+  check(check_integer_min(cfg.partial.full_build_idle_ms, 0, "partial.full_build_idle_ms"))
+  check(check_enum(cfg.partial.granularity, partial_granularities, "partial.granularity"))
   check(check_type(cfg.partial.full_build_on_save, "boolean", "partial.full_build_on_save"))
   check(check_type(cfg.partial.import_main_aux, "boolean", "partial.import_main_aux"))
+
+  -- warm_worker
+  check(check_type(cfg.warm_worker.enabled, "boolean", "warm_worker.enabled"))
+  check(check_type(cfg.warm_worker.preload_fonts, "boolean", "warm_worker.preload_fonts"))
+  check(check_type(cfg.warm_worker.preload_pdfxform, "boolean", "warm_worker.preload_pdfxform"))
+  check(check_string_list(cfg.warm_worker.engines, "warm_worker.engines"))
+  check(check_integer_min(cfg.warm_worker.boot_timeout_ms, 1000, "warm_worker.boot_timeout_ms"))
+  check(check_integer_min(cfg.warm_worker.idle_ttl_ms, 1000, "warm_worker.idle_ttl_ms"))
+
+  -- draft_ipc
+  check(check_type(cfg.draft_ipc.enabled, "boolean", "draft_ipc.enabled"))
+  check(check_integer_min(cfg.draft_ipc.dpi, 72, "draft_ipc.dpi"))
+  check(check_integer_min(cfg.draft_ipc.max_pages, 10, "draft_ipc.max_pages"))
+  check(check_integer_min(cfg.draft_ipc.max_width_cols, 8, "draft_ipc.max_width_cols"))
+  check(check_integer_min(cfg.draft_ipc.max_height_rows, 1, "draft_ipc.max_height_rows"))
+  check(check_enum(cfg.draft_ipc.position, { "above", "below" }, "draft_ipc.position"))
+  check(
+    check_enum(
+      cfg.draft_ipc.border,
+      { "none", "single", "rounded", "solid", "double" },
+      "draft_ipc.border"
+    )
+  )
+  check(
+    check_enum(
+      cfg.draft_ipc.protocol,
+      { "auto", "x11", "kitty", "kitty_unicode", "iterm2", "sixel", "none" },
+      "draft_ipc.protocol"
+    )
+  )
+  check(check_integer_min(cfg.draft_ipc.debounce_ms, 0, "draft_ipc.debounce_ms"))
 
   -- viewer
   if type(cfg.viewer.name) ~= "string" or cfg.viewer.name == "" then
     check(string.format("viewer.name: expected non-empty string, got %s", type(cfg.viewer.name)))
-  elseif cfg.viewer.name ~= "zathura" and cfg.viewer.name ~= "none" then
+  elseif cfg.viewer.name ~= "zathura" and cfg.viewer.name ~= "sioyek" and cfg.viewer.name ~= "none" then
     local viewer_mod = package.loaded["nuxifier.viewer"]
     local is_registered = type(viewer_mod) == "table"
       and type(viewer_mod.is_registered) == "function"
@@ -401,7 +535,7 @@ function M.validate(cfg)
     if not is_registered then
       check(
         string.format(
-          "viewer.name: invalid value %q (expected 'zathura', 'none', or an adapter registered via nuxifier.viewer.register)",
+          "viewer.name: invalid value %q (expected 'zathura', 'sioyek', 'none', or an adapter registered via nuxifier.viewer.register)",
           cfg.viewer.name
         )
       )
@@ -410,6 +544,7 @@ function M.validate(cfg)
   check(check_type(cfg.viewer.auto_open, "boolean", "viewer.auto_open"))
   check(check_type(cfg.viewer.focus_on_open, "boolean", "viewer.focus_on_open"))
   check(check_type(cfg.viewer.zathura, "table", "viewer.zathura"))
+  check(check_type(cfg.viewer.sioyek, "table", "viewer.sioyek"))
 
   -- synctex
   check(check_type(cfg.synctex.enabled, "boolean", "synctex.enabled"))
@@ -421,6 +556,7 @@ function M.validate(cfg)
   check(check_type(cfg.diagnostics.show_warnings, "boolean", "diagnostics.show_warnings"))
   check(check_type(cfg.diagnostics.show_hbox_warnings, "boolean", "diagnostics.show_hbox_warnings"))
   check(check_type(cfg.diagnostics.update_in_insert, "boolean", "diagnostics.update_in_insert"))
+  check(check_type(cfg.diagnostics.parse_in_insert, "boolean", "diagnostics.parse_in_insert"))
 
   -- shortcuts
   check(check_type(cfg.shortcuts.enabled, "boolean", "shortcuts.enabled"))
@@ -493,6 +629,7 @@ function M.validate(cfg)
 
   check(check_string_list(cfg.viewer.zathura.extra_args, "viewer.zathura.extra_args"))
   check(check_enum(cfg.viewer.zathura.dbus_tool, { "auto", "gdbus", "dbus-send" }, "viewer.zathura.dbus_tool"))
+  check(check_string_list(cfg.viewer.sioyek.extra_args, "viewer.sioyek.extra_args"))
 
   if first_err then
     return false, first_err

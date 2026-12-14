@@ -67,6 +67,10 @@ local commands = {
     fn = "math_preview_toggle",
     desc = "Toggle live inline math formula previews",
   },
+  NuxifierDraftPreviewToggle = {
+    fn = "toggle_draft_preview",
+    desc = "Toggle persistent latex -ipc terminal draft paragraph preview",
+  },
 }
 
 for name, spec in pairs(commands) do

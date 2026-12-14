@@ -123,6 +123,10 @@ function M.get(name)
     return require("nuxifier.viewer.zathura"), nil
   end
 
+  if target == "sioyek" then
+    return require("nuxifier.viewer.sioyek"), nil
+  end
+
   return nil, "nuxifier.viewer.get: unknown PDF viewer adapter: " .. target
 end
 
@@ -131,9 +135,10 @@ end
 function M.list()
   local seen = {
     none = true,
+    sioyek = true,
     zathura = true,
   }
-  local names = { "none", "zathura" }
+  local names = { "none", "sioyek", "zathura" }
   for name in pairs(registry) do
     if not seen[name] then
       seen[name] = true

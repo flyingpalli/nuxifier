@@ -17,6 +17,10 @@ local M = {}
 
 local DIR_MODE = 448 -- 0700 (owner-only inside shared /dev/shm)
 local FILE_MODE = 420 -- 0644
+local WS_CACHE_TTL_NS = 10 * 1e9
+
+---@type table<string, { base_dir: string, using_shm: boolean, expires_ns: integer }>
+local ws_ensure_cache = {}
 
 ---Normalize a path to a clean absolute path.
 ---@param path string
@@ -275,11 +279,21 @@ function M.ensure(project, cfg)
   local fmt_dir = vim.fs.joinpath(base_dir, "fmt")
   local live_dir = vim.fs.joinpath(base_dir, "live")
 
-  for _, dir in ipairs({ base_dir, src_dir, build_dir, fmt_dir, live_dir }) do
-    local ok, err = mkdir_p(dir)
-    if not ok then
-      return nil, "nuxifier.shadow.ensure: " .. tostring(err)
+  local now = vim.uv.hrtime()
+  local cached = ws_ensure_cache[base_dir]
+  if not (cached and cached.using_shm == using_shm and now < cached.expires_ns and vim.uv.fs_stat(live_dir) ~= nil) then
+    for _, dir in ipairs({ base_dir, src_dir, build_dir, fmt_dir, live_dir }) do
+      local ok, err = mkdir_p(dir)
+      if not ok then
+        ws_ensure_cache[base_dir] = nil
+        return nil, "nuxifier.shadow.ensure: " .. tostring(err)
+      end
     end
+    ws_ensure_cache[base_dir] = {
+      base_dir = base_dir,
+      using_shm = using_shm,
+      expires_ns = now + WS_CACHE_TTL_NS,
+    }
   end
 
   ---@type NuxifierWorkspace
@@ -293,24 +307,57 @@ function M.ensure(project, cfg)
     live_dir = live_dir,
     using_shm = using_shm,
     shadowed_files = {},
+    synced_ticks = {},
   }
   return ws, nil
+end
+
+---Read lines for `abs_path` directly from a loaded Neovim buffer if available (no disk I/O).
+---@param abs_path string
+---@return string[] | nil lines
+---@return boolean is_dirty
+---@return integer | nil bufnr
+function M.get_loaded_buffer_lines(abs_path)
+  if type(abs_path) ~= "string" or abs_path == "" then
+    return nil, false, nil
+  end
+  local target = normalize_abs(abs_path)
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" then
+      local raw = vim.api.nvim_buf_get_name(bufnr)
+      if raw ~= "" and normalize_abs(raw) == target then
+        local dirty = vim.bo[bufnr].modified == true
+        if dirty then
+          return vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), true, bufnr
+        end
+        return nil, false, bufnr
+      end
+    end
+  end
+  return nil, false, nil
 end
 
 ---Flush unsaved Neovim buffers belonging to the project into ws.src_dir.
 ---@param ws NuxifierWorkspace
 ---@param bufnrs integer[] | nil
+---@param opts { skip_write_paths?: table<string, boolean> } | nil
 ---@return table<string, string> shadowed_files
 ---@return string | nil err
-function M.sync_buffers(ws, bufnrs)
-  local ok_src, err_src = mkdir_p(ws.src_dir)
-  if not ok_src then
-    return {}, "nuxifier.shadow.sync_buffers: " .. tostring(err_src)
+function M.sync_buffers(ws, bufnrs, opts)
+  if vim.uv.fs_stat(ws.src_dir) == nil then
+    local ok_src, err_src = mkdir_p(ws.src_dir)
+    if not ok_src then
+      return {}, "nuxifier.shadow.sync_buffers: " .. tostring(err_src)
+    end
   end
 
   local prev_shadowed = ws.shadowed_files or {}
+  local prev_ticks = ws.synced_ticks or {}
+  local skip_write = type(opts) == "table" and opts.skip_write_paths or nil
   ---@type table<string, string>
   local new_shadowed = {}
+  ---@type table<string, integer>
+  local new_ticks = {}
   local targets = bufnrs or vim.api.nvim_list_bufs()
 
   for _, bufnr in ipairs(targets) do
@@ -322,16 +369,26 @@ function M.sync_buffers(ws, bufnrs)
         if rel then
           local shadow_path = normalize_abs(vim.fs.joinpath(ws.src_dir, rel))
           if vim.bo[bufnr].modified then
-            local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-            local content = table.concat(lines, "\n") .. "\n"
-            local ok_w, err_w = write_file_sync(shadow_path, content)
-            if not ok_w then
-              return new_shadowed, "nuxifier.shadow.sync_buffers: " .. tostring(err_w)
+            local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+            local already_synced = (prev_ticks[real_path] == tick)
+              and (prev_shadowed[real_path] == shadow_path)
+              and (vim.uv.fs_stat(shadow_path) ~= nil)
+            if not already_synced and not (skip_write and skip_write[real_path]) then
+              local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+              local content = table.concat(lines, "\n") .. "\n"
+              local ok_w, err_w = write_file_sync(shadow_path, content)
+              if not ok_w then
+                ws_ensure_cache[ws.base_dir] = nil
+                return new_shadowed, "nuxifier.shadow.sync_buffers: " .. tostring(err_w)
+              end
+              new_ticks[real_path] = tick
+            elseif already_synced then
+              new_ticks[real_path] = tick
             end
             new_shadowed[real_path] = shadow_path
           else
-            if vim.uv.fs_stat(shadow_path) ~= nil then
-              vim.uv.fs_unlink(shadow_path)
+            if prev_shadowed[real_path] or vim.uv.fs_stat(shadow_path) ~= nil then
+              pcall(vim.uv.fs_unlink, shadow_path)
               prune_empty_parents(vim.fs.dirname(shadow_path), ws.src_dir)
             end
           end
@@ -351,6 +408,7 @@ function M.sync_buffers(ws, bufnrs)
   end
 
   ws.shadowed_files = new_shadowed
+  ws.synced_ticks = new_ticks
   return new_shadowed, nil
 end
 
@@ -476,7 +534,15 @@ function M.cleanup(ws, remove_fmt)
     return false, "nuxifier.shadow.cleanup: invalid workspace"
   end
 
-  local dirs = { ws.src_dir, ws.build_dir, ws.live_dir }
+  local dirs = {
+    ws.src_dir,
+    ws.build_dir,
+    vim.fs.joinpath(ws.base_dir, "build_a"),
+    vim.fs.joinpath(ws.base_dir, "build_b"),
+    vim.fs.joinpath(ws.base_dir, "warm"),
+    vim.fs.joinpath(ws.base_dir, "draft_ipc"),
+    ws.live_dir,
+  }
   if remove_fmt then
     table.insert(dirs, ws.fmt_dir)
     table.insert(dirs, ws.base_dir)
@@ -495,7 +561,9 @@ function M.cleanup(ws, remove_fmt)
     end
   end
 
+  ws_ensure_cache[normalize_abs(ws.base_dir)] = nil
   ws.shadowed_files = {}
+  ws.synced_ticks = {}
   return true, nil
 end
 

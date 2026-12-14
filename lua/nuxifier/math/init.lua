@@ -515,6 +515,11 @@ local function execute_update(bufnr, mode_override, on_done)
       }, "|")
     )
 
+    local draft_ipc = package.loaded["nuxifier.draft_ipc"]
+    if type(draft_ipc) == "table" and type(draft_ipc.hide) == "function" then
+      draft_ipc.hide()
+    end
+
     local shown = ui.show({
       parent_win = win,
       span = span,

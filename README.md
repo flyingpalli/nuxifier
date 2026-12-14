@@ -10,9 +10,12 @@
 - **Deterministic root and engine detection**:
   - **Project root**: Follows `% !TEX root` chains up to depth 10 (relative or absolute), else uses the current buffer if it contains `\documentclass`, else scans upward prioritizing files that `\input`/`\include`/`\subfile`/`\InputIfFileExists` the current buffer, then filename order (`main.tex`, `root.tex`, `master.tex`, `<dirname>.tex`, `paper.tex`, `thesis.tex`, `index.tex`). Upward scans stop at `.git`, `.latexmkrc`, `latexmkrc`, `$HOME`, `/tmp`, or `/`.
   - **TeX engine**: Resolves `compiler.engine` override -> `% !TEX program` / `% !TEX TS-program` (first 20 lines) -> preamble package heuristics (`luacode`, `luatexbase`, `luatextra` -> `lualatex`; `xetex`, `xeCJK` -> `xelatex`; `fontspec`, `unicode-math`, `polyglossia` -> `lualatex` if executable, else `xelatex`) -> `pdflatex`.
-- **Safe `pdflatex` preamble precompilation (`.fmt`)**: Dumps the safe preamble prefix with `pdftex -ini -halt-on-error`, hashes engine binary/version plus recursive local `\input`/`\include`/`.sty`/`.cls` dependencies (including dirty buffers, cycle-safe) with SHA-256, preserves 1-to-1 line numbers via `%` padding, and poisons broken hashes per session with automatic fallback to plain `pdflatex`. Skipped automatically for `lualatex`, `xelatex`, and `preamble.unsafe_classes`.
-- **Single-flight debounced queue and bibliography pipeline**: Watches `.tex`, `.ltx`, `.sty`, `.cls`, `.bib`, `.tikz`, and `.pgf` buffers under the project root. Coalesces rapid edits (`debounce_ms`, capped by `max_debounce_ms`; `full` overrides `partial`; `manual` > `save` > `edit`), terminates stale jobs cleanly via detached process-group `SIGTERM` -> `SIGKILL` (`setsid` + `VimLeavePre` shutdown), runs `biber` (on `.bcf` hash change) or `bibtex` (on `.aux` `\bibdata` change), and reruns up to `compiler.max_reruns` times for cross-references on full builds.
-- **Partial-document fast path**: Compiles only the cursor-enclosing Beamer `frame`, `\subsection`, `\section`, or `\chapter` with `-jobname=partial`, `\nofiles`, and read-only import of `main.aux` (plus `biblatex` `main.bbl` redirection) so `\ref`, `\eqref`, and `\cite` keep resolving without modifying `main.aux`. Falls back to a full build outside structural units, and runs a full build on `:w` when `partial.full_build_on_save = true`.
+- **Safe `pdflatex` preamble precompilation (`.fmt`)**: Defaults to `preamble.mode = "smart"`, which uses `mylatexformat.ltx` (via a generated `dump_mlf.tex`) to precompile the full preamble (including `tikz`, `biblatex`, `hyperref`, and `cleveref`) for both full and partial builds, automatically falling back to optimistic and conservative native prefix-split `\dump` when needed. Hashes engine binary/version plus recursive local `\input`/`\include`/`.sty`/`.cls` dependencies (including dirty buffers, cycle-safe) with SHA-256, preserves 1-to-1 line numbers via `%` padding, and poisons broken hashes per session with automatic fallback to plain `pdflatex`.
+- **Prewarmed standby TeX worker pool**: Keeps a pair of alternating TeX workers (`warm_a`/`warm_b`) paused at `\read-1` with preamble, read-only `main.aux`/`main.bbl`, fonts, and `\immediate\pdfxform0` (`pdftex.map`) already loaded, dispatching edit drafts in ~25–115 ms (including Beamer and non-`.fmt` engines like `lualatex`/`xelatex`).
+- **Single-flight debounced queue, double-buffered slots, and bibliography pipeline**: Watches `.tex`, `.ltx`, `.sty`, `.cls`, `.bib`, `.tikz`, and `.pgf` buffers under the project root. Uses word-boundary smart debouncing (`debounce_boundary_ms = 15`, `debounce_ms = 100`, capped by `max_debounce_ms = 250`), adaptive preemption (`cancel_on_edit = "adaptive"`) with double-buffered build slots (`build_a`/`build_b`), zero-copy `/dev/shm` PDF swaps, uncompressed draft PDFs and SyncTeX (`-synctex=-1`), safe `\nofiles` gating when labels/cites are unchanged, decoupled async log parsing, and multi-pass `biber`/`bibtex` + cross-reference reruns on full builds.
+- **Viewport, paragraph, and structural partial fast path**: Supports `viewport`, `paragraph`, `frame`, `subsection`, `section`, and `chapter` granularities with balanced environment/math-block extraction, `-jobname=partial`, `\nofiles`, and read-only `main.aux`/`main.bbl` import. With `partial.auto_in_insert = true`, Insert-mode drafts automatically compile only the visible viewport and trigger a background full refresh after typing pauses (`full_build_idle_ms`) or on `InsertLeave` / `:w`.
+- **Persistent `latex -ipc` terminal draft preview**: Renders the active paragraph via a persistent `latex -ipc` + `dvipng --follow` daemon in a terminal floating window (Kitty, iTerm2, Sixel, or X11 overlay) in a few milliseconds while typing outside math spans, automatically yielding to `math_preview` inside math spans and to the warm PDF worker on TikZ/PDF-graphic blocks.
+- **Built-in Zathura and Sioyek PDF viewer adapters**: Ships first-class SyncTeX adapters for both Zathura (D-Bus) and Sioyek (MuPDF + OpenGL GPU rendering via `--reuse-window`, `--nofocus`, `--inverse-search`, and `--forward-search-file`), plus a registry for custom viewers.
 - **Non-destructive atomic PDF swaps and Git-clean trees**: Validates `%PDF-` header and `%%EOF` trailer before atomically renaming into `live/<jobname>.pdf` and `live/<jobname>.synctex.gz`. Sets `SOURCE_DATE_EPOCH=0` (when unset, without setting `FORCE_SOURCE_DATE=1`) so `\today` keeps the real local date while PDF metadata stays deterministic, allowing byte-identical rebuilds (such as comment-only edits) to skip replacing `live/<jobname>.pdf` while still updating `.synctex.gz`. Auxiliary files never touch the Git worktree; on full builds, `compiler.sync_pdf_to_root = true` atomically copies only `<jobname>.pdf` back to `<root_dir>/<jobname>.pdf` (add `*.pdf` to `.gitignore` if you do not commit PDFs).
 - **Async diagnostics, log view, and outline**: Reads logs asynchronously via `vim.uv` with TeX file-stack tracking, parses `-file-line-error`, LaTeX/package/class warnings, Biber/BibTeX diagnostics, and optional hbox warnings into the `nuxifier_diagnostics` `vim.diagnostic` namespace with shadow-to-real path and partial line-offset translation. `:NuxifierLog` opens diagnostics in quickfix (or a `nuxifierlog` scratch buffer when clean); `:NuxifierOutline` lists chapters, sections, subsections, subsubsections, Beamer frames, and `\label`s across the project via `vim.ui.select` (or quickfix fallback).
 - **Live Insert-mode math formula preview**: Pure-Lua scanner (no Tree-sitter needed) renders closed and unclosed math spans inline while typing, repairing unfinished syntax with gray placeholder boxes via persistent `latex -ipc` + `dvipng --follow` daemons (with `pdf_oneshot` fallback for `lualatex`, `xelatex`, and `tikzcd`).
@@ -23,7 +26,9 @@
 - **OS**: Linux (`/dev/shm`, `/proc`, and Linux `TIOCGWINSZ` ioctl; Windows is unsupported)
 - **Editor**: Neovim `0.10` or newer (LuaJIT build)
 - **TeX Live (core compilation)**: `pdflatex`, `pdftex` (for `.fmt` precompilation), optional `lualatex`, `xelatex`, `biber`, `bibtex`, `synctex`, `kpsewhich`
-- **PDF viewer (default Zathura adapter)**: `zathura` with `zathura-pdf-poppler` or `zathura-pdf-mupdf`, plus `gdbus` (`libglib2.0-bin`) or `dbus-send` (`dbus-bin`) for D-Bus window detection and SyncTeX
+- **PDF viewer**:
+  - **Zathura (default)**: `zathura` with `zathura-pdf-mupdf` (recommended for 3–6x faster live redraws) or `zathura-pdf-poppler`, plus `gdbus` (`libglib2.0-bin`) or `dbus-send` (`dbus-bin`) for D-Bus window detection and SyncTeX
+  - **Sioyek (built-in)**: `sioyek` (`viewer.name = "sioyek"`) for GPU-accelerated MuPDF rendering with native SyncTeX forward and inverse search
 - **Live math preview (optional, enabled by default)**:
   - `latex` (DVI mode with `-ipc`) and `dvipng` (`--follow`) for fast `<10 ms` `dvi_ipc` rasterization
   - `pdftocairo` (`poppler-utils`) for `pdf_oneshot` fallback (`lualatex`, `xelatex`, `tikzcd`)
@@ -54,6 +59,7 @@
     "NuxifierMathPreviewStart",
     "NuxifierMathPreviewStop",
     "NuxifierMathPreviewToggle",
+    "NuxifierDraftPreviewToggle",
   },
   opts = {
     -- Optional overrides; defaults are listed below.
@@ -68,7 +74,9 @@ Calling `require("nuxifier").setup(opts)` deep-merges `opts` into the defaults b
 ```lua
 require("nuxifier").setup({
   auto_start = false,        -- Automatically start live compilation on FileType tex/plaintex/latex
-  compile_in_insert = false, -- Trigger debounced builds on TextChangedI while typing in Insert mode
+  compile_in_insert = true,  -- Trigger debounced builds on TextChangedI while typing in Insert mode
+  smart_debounce = true,     -- Use debounce_boundary_ms at spaces, punctuation, and closing delimiters
+  debounce_boundary_ms = 15, -- Short debounce (ms) at word and TeX group boundaries
   debounce_ms = 100,         -- Debounce delay (ms) before starting an edit-triggered build
   max_debounce_ms = 250,     -- Maximum total debounce wait (ms) during continuous typing (0 disables cap)
   log_level = "warn",        -- "debug" | "info" | "warn" | "error"
@@ -84,7 +92,12 @@ require("nuxifier").setup({
     shell_escape = false,    -- Pass -shell-escape to TeX engine and pdftex -ini
     timeout_ms = 30000,      -- Per-step subprocess timeout (ms)
     cancel_grace_ms = 150,   -- Grace period (ms) between SIGTERM and SIGKILL on process groups
-    cancel_on_edit = false,  -- Preempt active draft builds on new edits (false lets drafts finish live)
+    cancel_on_edit = "adaptive", -- true | false | "adaptive" (preempt only young drafts < cancel_age_ratio * EMA)
+    cancel_age_ratio = 0.25, -- Age fraction threshold used when cancel_on_edit = "adaptive"
+    double_buffer_build = true, -- Alternate build_a/build_b slots so preempted builds never block the next run
+    draft_uncompressed_pdf = true, -- Set \pdfcompresslevel=0\pdfobjcompresslevel=0 on edit drafts
+    draft_synctex = "uncompressed", -- "uncompressed" (-synctex=-1) | "off" (-synctex=0 in Insert) | "compressed"
+    draft_nofiles = true,    -- Inject \nofiles on full edit drafts when \label/\cite/headings are unchanged
     max_reruns = 3,          -- Maximum cross-reference / bibliography reruns on full builds
     bib_tool = "auto",       -- "auto" | "biber" | "bibtex" | "none"
     sync_pdf_to_root = true, -- Atomically copy validated PDF back to <root_dir>/<jobname>.pdf on full builds
@@ -92,7 +105,8 @@ require("nuxifier").setup({
 
   preamble = {
     enabled = true,
-    mode = "auto",           -- "auto" | "mylatexformat" | "off"
+    mode = "smart",          -- "smart" | "auto" | "mylatexformat" | "off"
+    optimistic_dump = true,  -- Keep tikz/hyperref/tcolorbox in native fallback dumps if mylatexformat is unavailable
     unsafe_classes = { "beamer", "standalone" },
     unsafe_packages = {
       "biblatex",
@@ -119,18 +133,46 @@ require("nuxifier").setup({
 
   partial = {
     enabled = false,
-    granularity = "auto",    -- "auto" | "frame" | "subsection" | "section" | "chapter"
+    auto_in_insert = true,            -- Auto-slice visible viewport during Insert mode after initial full build
+    insert_granularity = "viewport",  -- Granularity used by auto_in_insert
+    viewport_margin_lines = 25,       -- Extra context lines above/below visible window for viewport slicing
+    full_build_idle_ms = 800,         -- Background full-build refresh delay (ms) after Insert typing pauses
+    granularity = "auto",             -- "auto" | "viewport" | "paragraph" | "frame" | "subsection" | "section" | "chapter"
     full_build_on_save = true,
     import_main_aux = true,
   },
 
+  warm_worker = {
+    enabled = true,                           -- Keep prewarmed TeX standby workers paused at \read-1
+    preload_fonts = true,                     -- Preload text/math fonts during warmup
+    preload_pdfxform = true,                  -- Run \immediate\pdfxform0 (pdflatex) / \saveboxresource0 (lualatex) to preload font map
+    engines = { "pdflatex", "lualatex", "xelatex" },
+    boot_timeout_ms = 15000,
+    idle_ttl_ms = 300000,                     -- Reap idle standby workers after 5 minutes
+  },
+
+  draft_ipc = {
+    enabled = true,          -- Persistent latex -ipc + dvipng --follow terminal paragraph preview in Insert mode
+    dpi = 160,
+    max_pages = 450,         -- Recycle persistent DVI daemon after this many pages
+    max_width_cols = 80,
+    max_height_rows = 24,
+    position = "below",      -- "above" | "below"
+    border = "rounded",      -- "none" | "single" | "rounded" | "solid" | "double"
+    protocol = "auto",       -- "auto" | "x11" | "kitty" | "kitty_unicode" | "iterm2" | "sixel" | "none"
+    debounce_ms = 25,
+  },
+
   viewer = {
-    name = "zathura",        -- "zathura" | "none" | custom name registered via nuxifier.viewer.register
+    name = "zathura",        -- "zathura" | "sioyek" | "none" | custom name registered via nuxifier.viewer.register
     auto_open = true,
-    focus_on_open = false,   -- Forwarded to viewer adapters as opts.focus (Zathura focus follows WM rules)
+    focus_on_open = false,   -- Forwarded to viewer adapters as opts.focus (Sioyek honors --nofocus; Zathura follows WM)
     zathura = {
       extra_args = {},
       dbus_tool = "auto",    -- "auto" | "gdbus" | "dbus-send"
+    },
+    sioyek = {
+      extra_args = {},
     },
   },
 
@@ -145,6 +187,7 @@ require("nuxifier").setup({
     show_warnings = true,
     show_hbox_warnings = false,
     update_in_insert = false, -- Controls vim.diagnostic rendering in Insert mode (independent of compile_in_insert)
+    parse_in_insert = false,  -- Skip log parsing on clean Insert-mode edit drafts when update_in_insert is false
   },
 
   shortcuts = {
@@ -242,6 +285,7 @@ Place `% !nuxifier-cursor` on any line in your starter template to position the 
 | `:NuxifierMathPreviewStart` | `require("nuxifier").math_preview_start(bufnr?)` | Enable live inline math formula previews. |
 | `:NuxifierMathPreviewStop` | `require("nuxifier").math_preview_stop()` | Disable live inline math formula previews and stop math workers. |
 | `:NuxifierMathPreviewToggle` | `require("nuxifier").math_preview_toggle(bufnr?)` | Toggle live inline math formula previews on or off. |
+| `:NuxifierDraftPreviewToggle` | `require("nuxifier").toggle_draft_preview()` | Toggle persistent `latex -ipc` terminal draft paragraph preview on or off. |
 
 ## Optional Shortcuts and VimTeX Coexistence
 
@@ -268,11 +312,12 @@ Place `% !nuxifier-cursor` on any line in your starter template to position the 
   In Zathura, `Ctrl + LeftClick` jumps back to the exact real project file and line in Neovim (automatically translating `/dev/shm` shadow paths and partial-build line offsets, and avoiding special windows like quickfix).
 - **Forward search**: Run `:NuxifierForwardSync` (or `<localleader>nv` when shortcuts are enabled), or set `synctex.auto_forward_on_build = true`.
 - **Optional `~/.config/zathura/zathurarc`**: Ensure Zathura uses a SyncTeX-capable backend such as `zathura-pdf-poppler` or `zathura-pdf-mupdf`. No manual `synctex-editor-command` entry in `zathurarc` is required when Zathura is launched by `nuxifier.nvim`. On dark Zathura UI themes with white PDF pages (`recolor false`), adding `set default-bg "#FFFFFF"`, `set render-loading false`, and `set render-loading-bg "#FFFFFF"` after your theme `include` avoids dark flashes during reloads. Window focus on launch is controlled by your Linux window manager.
-- **Custom viewer adapters**: Register any custom viewer (for example Sioyek or MuPDF) before calling `require("nuxifier").setup({ viewer = { name = "sioyek" } })`:
+- **Built-in Sioyek adapter**: Set `viewer = { name = "sioyek" }` to use Sioyek's GPU-accelerated MuPDF renderer with `--reuse-window`, `--nofocus`, native SyncTeX forward search (`--forward-search-file` / `--forward-search-line`), and automatic `--inverse-search` placeholder mapping (`%1`/`%2`).
+- **Custom viewer adapters**: Register any custom viewer (for example MuPDF or Okular) before calling `require("nuxifier").setup({ viewer = { name = "myviewer" } })`:
   ```lua
-  require("nuxifier.viewer").register("sioyek", {
-    name = "sioyek",
-    is_available = function() return vim.fn.executable("sioyek") == 1, nil end,
+  require("nuxifier.viewer").register("myviewer", {
+    name = "myviewer",
+    is_available = function() return vim.fn.executable("myviewer") == 1, nil end,
     open = function(pdf_path, opts) ... end,         -- opts: { focus, editor_cmd, extra_args }
     is_running = function(pdf_path, on_result) on_result(false) end,
     reload = function(pdf_path) return true, nil end,
@@ -298,6 +343,8 @@ Place `% !nuxifier-cursor` on any line in your starter template to position the 
   errors = 0,
   warnings = 0,
   partial_enabled = false,
+  warm_worker_ready = false, -- Whether a prewarmed standby TeX worker is ready to dispatch
+  draft_ipc_active = true,   -- Whether terminal draft IPC preview is enabled
   math_preview_active = true,
 }
 ```

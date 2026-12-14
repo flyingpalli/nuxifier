@@ -1,6 +1,6 @@
 ---Partial-document fast path for enclosing sections, chapters, and Beamer frames.
 
----@alias NuxifierUnitKind "frame" | "subsection" | "section" | "chapter"
+---@alias NuxifierUnitKind "paragraph" | "viewport" | "frame" | "subsection" | "section" | "chapter"
 
 ---@class NuxifierPartialSlice
 ---@field kind NuxifierUnitKind
@@ -9,6 +9,13 @@
 ---@field end_line integer 1-indexed end line in the real source file.
 ---@field source_file string Absolute path to the real source file.
 ---@field lines string[] Extracted source lines for the unit.
+---@field counter_setup_line string | nil Optional single-line TeX counter initializer emitted after \begin{document}.
+
+---@class NuxifierFindUnitOpts
+---@field bufnr integer | nil Optional buffer handle enabling changedtick structure caching.
+---@field view_top integer | nil Optional 1-indexed top visible line for viewport granularity.
+---@field view_bottom integer | nil Optional 1-indexed bottom visible line for viewport granularity.
+---@field margin_lines integer | nil Extra lines above/below viewport (default 25).
 
 ---@class NuxifierPartialDocument
 ---@field slice NuxifierPartialSlice
@@ -19,8 +26,18 @@
 ---@field main_aux_path string | nil Optional path to main.aux for read-only label/citation import.
 ---@field use_nofiles boolean | nil Default true so partial runs do not overwrite main .aux files.
 ---@field padded_preamble boolean | nil True when lines are compiled against a precompiled .fmt.
+---@field use_endofdump boolean | nil True when compiling against a mylatexformat .fmt.
+---@field uncompressed_pdf boolean | nil True to emit \pdfcompresslevel=0\pdfobjcompresslevel=0 before \begin{document}.
 
 local M = {}
+
+---@type table<integer, { tick: integer, line_count: integer, doc_start: integer | nil, doc_end: integer | nil, has_docclass: boolean, frames: table[], headers: table[], env_blocks: table[] }>
+local structure_cache = {}
+
+---Clear cached per-buffer structural scans.
+function M.reset()
+  structure_cache = {}
+end
 
 ---@type table<string, boolean>
 local VERBATIM_ENVS = {
@@ -218,13 +235,14 @@ end
 local function has_documentclass(lines)
   local in_verbatim = nil
   for _, raw in ipairs(lines) do
-    local line = type(raw) == "string" and raw:gsub("\r$", "") or ""
+    local line = type(raw) == "string" and raw or ""
     if in_verbatim then
-      if line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
+      if line:find("\\end", 1, true) and line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
         in_verbatim = nil
       end
-    else
-      local code = strip_verb_spans(strip_tex_comment(line))
+    elseif line:find("\\documentclass", 1, true) or line:find("\\begin", 1, true) then
+      local clean = line:sub(-1) == "\r" and line:sub(1, -2) or line
+      local code = strip_verb_spans(strip_tex_comment(clean))
       local env = code:match("\\begin%s*{%s*([^}%s]+)%s*}")
       if env and VERBATIM_ENVS[env] and not code:find("\\end%s*{%s*" .. escape_lua_pattern(env) .. "%s*}") then
         in_verbatim = env
@@ -246,13 +264,14 @@ local function find_document_bounds(lines)
   local in_verbatim = nil
 
   for lnum, raw in ipairs(lines) do
-    local line = type(raw) == "string" and raw:gsub("\r$", "") or ""
+    local line = type(raw) == "string" and raw or ""
     if in_verbatim then
-      if line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
+      if line:find("\\end", 1, true) and line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
         in_verbatim = nil
       end
-    else
-      local code = strip_verb_spans(strip_tex_comment(line))
+    elseif line:find("\\begin", 1, true) or line:find("\\end", 1, true) then
+      local clean = line:sub(-1) == "\r" and line:sub(1, -2) or line
+      local code = strip_verb_spans(strip_tex_comment(clean))
       local pos = 1
       local len = #code
       while pos <= len do
@@ -322,6 +341,7 @@ end
 ---@return boolean matched
 ---@return string | nil title
 ---@return integer next_pos
+---@return boolean is_starred
 local function parse_section_heading(lines, lnum, code, pos, body_end)
   local len = #code
   local p = skip_ws(code, pos)
@@ -340,7 +360,7 @@ local function parse_section_heading(lines, lnum, code, pos, body_end)
   end
 
   if opt_unclosed then
-    return true, nil, len + 1
+    return true, nil, len + 1, has_star
   end
 
   if p <= len and code:sub(p, p) == "{" then
@@ -383,17 +403,17 @@ local function parse_section_heading(lines, lnum, code, pos, body_end)
         cur = cur + 1
       end
       local joined = vim.trim(table.concat(chunks, " "):gsub("%s+", " "))
-      return true, joined ~= "" and joined or nil, len + 1
+      return true, joined ~= "" and joined or nil, len + 1, has_star
     end
-    return true, (clean and clean ~= "") and clean or nil, after_brace
+    return true, (clean and clean ~= "") and clean or nil, after_brace, has_star
   end
 
   -- Handle `\section\n{Title}` or `\section*\n{Title}` or `\section[Short]\n{Title}`.
   if p > len and (has_star or had_opt or next_code_starts_arg(lines, lnum + 1, body_end)) then
-    return true, nil, len + 1
+    return true, nil, len + 1, has_star
   end
 
-  return false, nil, pos
+  return false, nil, pos, false
 end
 
 ---Extract clean preamble lines (lines strictly before `\begin{document}`) from main.tex lines.
@@ -415,13 +435,421 @@ function M.extract_preamble(main_lines)
   return out, doc_start
 end
 
+---Check whether a line is blank (whitespace-only).
+---@param line string | nil
+---@return boolean
+local function is_blank_line(line)
+  return type(line) ~= "string" or line:match("^%s*$") ~= nil
+end
+
+---Check whether a line contains any non-comment TeX content.
+---@param line string | nil
+---@return boolean
+local function has_code_content(line)
+  if type(line) ~= "string" or line == "" then
+    return false
+  end
+  local clean = line:sub(-1) == "\r" and line:sub(1, -2) or line
+  return strip_tex_comment(clean):match("%S") ~= nil
+end
+
+---Scan structural headers, Beamer frames, and environment/display-math blocks in a single fast pass.
+---@param lines string[]
+---@param opts NuxifierFindUnitOpts | nil
+---@return { doc_start: integer | nil, doc_end: integer | nil, has_docclass: boolean, frames: table[], headers: table[], env_blocks: table[] }
+local function scan_document_structure(lines, opts)
+  local bufnr = opts and opts.bufnr
+  local tick = nil
+  if type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr) then
+    tick = vim.api.nvim_buf_get_changedtick(bufnr)
+    local cached = structure_cache[bufnr]
+    if cached and cached.tick == tick and cached.line_count == #lines then
+      return cached
+    end
+  end
+
+  local doc_start, doc_end = find_document_bounds(lines)
+  local has_docclass = (not doc_start) and has_documentclass(lines) or false
+
+  ---@type { kind: "frame", title: string | nil, start_line: integer, end_line: integer }[]
+  local frames = {}
+  ---@type { title: string | nil, start_line: integer }[]
+  local frame_stack = {}
+  ---@type { kind: NuxifierUnitKind, rank: integer, title: string | nil, line: integer, starred: boolean }[]
+  local headers = {}
+  ---@type { start_line: integer, end_line: integer }[]
+  local env_blocks = {}
+  ---@type { env: string, start_line: integer }[]
+  local env_stack = {}
+  local display_bracket_start = nil
+  local display_dollar_start = nil
+
+  if doc_start or not has_docclass then
+    local body_start = doc_start and (doc_start + 1) or 1
+    local body_end = doc_end and (doc_end - 1) or #lines
+    local in_verbatim = nil
+    local verbatim_start = nil
+
+    for lnum = body_start, body_end do
+      local raw = lines[lnum]
+      local line = type(raw) == "string" and raw or ""
+
+      if in_verbatim then
+        if line:find("\\end", 1, true) and line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
+          if verbatim_start then
+            table.insert(env_blocks, { start_line = verbatim_start, end_line = lnum })
+          end
+          in_verbatim = nil
+          verbatim_start = nil
+        end
+      else
+        local has_bs = line:find("\\", 1, true) ~= nil
+        local has_dd = line:find("$$", 1, true) ~= nil
+        if has_bs or has_dd then
+          local interesting = has_dd
+            or line:find("begin", 1, true) ~= nil
+            or line:find("end", 1, true) ~= nil
+            or line:find("section", 1, true) ~= nil
+            or line:find("chapter", 1, true) ~= nil
+            or line:find("frametitle", 1, true) ~= nil
+            or line:find("\\[", 1, true) ~= nil
+            or line:find("\\]", 1, true) ~= nil
+
+          if interesting then
+            local clean = line:sub(-1) == "\r" and line:sub(1, -2) or line
+            local code = strip_verb_spans(strip_tex_comment(clean))
+
+            -- Track display-math blocks (\[ ... \] and $$ ... $$) for balanced viewport/paragraph slicing.
+            if code:find("\\[", 1, true) or code:find("\\]", 1, true) or code:find("$$", 1, true) then
+              local mp = 1
+              local mlen = #code
+              while mp <= mlen do
+                local b = code:byte(mp)
+                if b == 92 and mp < mlen and not is_escaped_backslash(code, mp) then
+                  local nxt = code:byte(mp + 1)
+                  if nxt == 91 then -- \[
+                    if not display_bracket_start then
+                      display_bracket_start = lnum
+                    end
+                    mp = mp + 2
+                  elseif nxt == 93 then -- \]
+                    if display_bracket_start then
+                      table.insert(env_blocks, { start_line = display_bracket_start, end_line = lnum })
+                      display_bracket_start = nil
+                    end
+                    mp = mp + 2
+                  else
+                    mp = mp + 1
+                  end
+                elseif b == 36 and mp < mlen and code:byte(mp + 1) == 36 and not is_escaped_backslash(code, mp) then
+                  if not display_dollar_start then
+                    display_dollar_start = lnum
+                  else
+                    table.insert(env_blocks, { start_line = display_dollar_start, end_line = lnum })
+                    display_dollar_start = nil
+                  end
+                  mp = mp + 2
+                else
+                  mp = mp + 1
+                end
+              end
+            end
+
+            if
+              has_bs
+              and (
+                code:find("begin", 1, true)
+                or code:find("end", 1, true)
+                or code:find("section", 1, true)
+                or code:find("chapter", 1, true)
+                or code:find("frametitle", 1, true)
+              )
+            then
+              local pos = 1
+              local len = #code
+              local prev_cmd = nil
+
+              while pos <= len do
+                local s, e = code:find("\\[%a]+", pos)
+                if not s then
+                  break
+                end
+                local cmd = code:sub(s + 1, e)
+                pos = e + 1
+
+                if not is_escaped_backslash(code, s) then
+                  if cmd == "begin" then
+                    local env_name, after_env = parse_braced_arg(code, pos)
+                    if env_name then
+                      pos = after_env
+                      local trimmed_env = vim.trim(env_name)
+                      if VERBATIM_ENVS[trimmed_env] then
+                        if not code:find("\\end%s*{%s*" .. escape_lua_pattern(trimmed_env) .. "%s*}", pos) then
+                          in_verbatim = trimmed_env
+                          verbatim_start = lnum
+                        end
+                        break
+                      else
+                        table.insert(env_stack, { env = trimmed_env, start_line = lnum })
+                        if trimmed_env == "frame" then
+                          local p = pos
+                          -- Skip Beamer overlay <...> and option [...] specs in any order.
+                          for _ = 1, 4 do
+                            local p2 = skip_optional_group(code, p, "<", ">")
+                            p2 = skip_optional_group(code, p2, "[", "]")
+                            if p2 == p then
+                              break
+                            end
+                            p = p2
+                          end
+                          local title, after_title = parse_braced_arg(code, p)
+                          local clean_title = nil
+                          if title then
+                            pos = after_title
+                            local trimmed = vim.trim(title)
+                            if trimmed ~= "" then
+                              clean_title = trimmed
+                            end
+                          end
+                          table.insert(frame_stack, {
+                            title = clean_title,
+                            start_line = lnum,
+                          })
+                        end
+                      end
+                    end
+                  elseif cmd == "end" then
+                    local env_name, after_env = parse_braced_arg(code, pos)
+                    if env_name then
+                      pos = after_env
+                      local trimmed_env = vim.trim(env_name)
+                      for idx = #env_stack, 1, -1 do
+                        if env_stack[idx].env == trimmed_env then
+                          local open_env = table.remove(env_stack, idx)
+                          table.insert(env_blocks, {
+                            start_line = open_env.start_line,
+                            end_line = lnum,
+                          })
+                          break
+                        end
+                      end
+                      if trimmed_env == "frame" and #frame_stack > 0 then
+                        local open_frame = table.remove(frame_stack)
+                        table.insert(frames, {
+                          kind = "frame",
+                          title = open_frame.title,
+                          start_line = open_frame.start_line,
+                          end_line = lnum,
+                        })
+                      end
+                    end
+                  elseif cmd == "frametitle" then
+                    local p = skip_optional_group(code, pos, "<", ">")
+                    p = skip_optional_group(code, p, "[", "]")
+                    local title, after_title = parse_braced_arg(code, p)
+                    if title then
+                      pos = after_title
+                      local clean_title = vim.trim(title)
+                      if clean_title ~= "" and #frame_stack > 0 then
+                        local top = frame_stack[#frame_stack]
+                        if not top.title then
+                          top.title = clean_title
+                        end
+                      end
+                    end
+                  elseif SECTION_RANKS[cmd] and not DEFINITION_CMDS[prev_cmd] then
+                    local matched, title, next_pos, is_starred = parse_section_heading(lines, lnum, code, pos, body_end)
+                    if matched then
+                      pos = next_pos
+                      table.insert(headers, {
+                        kind = cmd,
+                        rank = SECTION_RANKS[cmd],
+                        title = title,
+                        line = lnum,
+                        starred = is_starred == true,
+                      })
+                    end
+                  end
+                end
+
+                prev_cmd = cmd
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local res = {
+    tick = tick or -1,
+    line_count = #lines,
+    doc_start = doc_start,
+    doc_end = doc_end,
+    has_docclass = has_docclass,
+    frames = frames,
+    headers = headers,
+    env_blocks = env_blocks,
+  }
+  if type(bufnr) == "number" and tick ~= nil then
+    structure_cache[bufnr] = res
+  end
+  return res
+end
+
+---Build a guarded single-line `\setcounter{...}` initializer from unstarred headers preceding `start_line`.
+---@param headers { kind: NuxifierUnitKind, rank: integer, title: string | nil, line: integer, starred: boolean }[]
+---@param start_line integer
+---@return string | nil
+local function build_counter_setup_line(headers, start_line)
+  local ch = 0
+  local sec = 0
+  local sub = 0
+  for _, h in ipairs(headers) do
+    if h.line >= start_line then
+      break
+    end
+    if not h.starred then
+      if h.kind == "chapter" then
+        ch = ch + 1
+        sec = 0
+        sub = 0
+      elseif h.kind == "section" then
+        sec = sec + 1
+        sub = 0
+      elseif h.kind == "subsection" then
+        sub = sub + 1
+      end
+    end
+  end
+  local parts = {}
+  if ch > 0 then
+    table.insert(parts, string.format("\\@ifundefined{c@chapter}{}{\\setcounter{chapter}{%d}}", ch))
+  end
+  if sec > 0 then
+    table.insert(parts, string.format("\\@ifundefined{c@section}{}{\\setcounter{section}{%d}}", sec))
+  end
+  if sub > 0 then
+    table.insert(parts, string.format("\\@ifundefined{c@subsection}{}{\\setcounter{subsection}{%d}}", sub))
+  end
+  if #parts == 0 then
+    return nil
+  end
+  return "\\makeatletter" .. table.concat(parts) .. "\\makeatother"
+end
+
+---Compute a balanced `[start_line, end_line]` window around a seed range for `"paragraph"` or `"viewport"` mode.
+---@param lines string[]
+---@param body_start integer
+---@param body_end integer
+---@param target_line integer
+---@param env_blocks { start_line: integer, end_line: integer }[]
+---@param kind "paragraph" | "viewport"
+---@param opts NuxifierFindUnitOpts | nil
+---@return integer | nil start_line
+---@return integer | nil end_line
+local function compute_balanced_window(lines, body_start, body_end, target_line, env_blocks, kind, opts)
+  local seed_start = target_line
+  local seed_end = target_line
+
+  if kind == "viewport" then
+    local margin = (opts and type(opts.margin_lines) == "number" and opts.margin_lines >= 0)
+        and math.floor(opts.margin_lines)
+      or 25
+    local vtop = (opts and type(opts.view_top) == "number" and opts.view_top >= 1) and math.floor(opts.view_top)
+      or target_line
+    local vbot = (opts and type(opts.view_bottom) == "number" and opts.view_bottom >= 1)
+        and math.floor(opts.view_bottom)
+      or target_line
+    if vtop > vbot then
+      vtop, vbot = vbot, vtop
+    end
+    seed_start = math.max(body_start, math.min(vtop, target_line) - margin)
+    seed_end = math.min(body_end, math.max(vbot, target_line) + margin)
+  else
+    -- If cursor sits on a blank line, nudge toward the nearest non-blank paragraph line.
+    if is_blank_line(lines[target_line]) then
+      local found = nil
+      for delta = 1, 5 do
+        if target_line - delta >= body_start and not is_blank_line(lines[target_line - delta]) then
+          found = target_line - delta
+          break
+        end
+        if target_line + delta <= body_end and not is_blank_line(lines[target_line + delta]) then
+          found = target_line + delta
+          break
+        end
+      end
+      if not found then
+        return nil, nil
+      end
+      seed_start = found
+      seed_end = found
+    end
+  end
+
+  local start_line = seed_start
+  local end_line = seed_end
+
+  -- Expand to blank-line paragraph boundaries.
+  while start_line > body_start and not is_blank_line(lines[start_line - 1]) do
+    start_line = start_line - 1
+  end
+  while end_line < body_end and not is_blank_line(lines[end_line + 1]) do
+    end_line = end_line + 1
+  end
+
+  -- Expand to include any overlapping \begin{env}...\end{env}, \[...\], or $$...$$ block to fixed point.
+  local changed = true
+  local iters = 0
+  while changed and iters < 32 do
+    changed = false
+    iters = iters + 1
+    for _, blk in ipairs(env_blocks) do
+      if blk.start_line <= end_line and blk.end_line >= start_line then
+        if blk.start_line < start_line then
+          start_line = math.max(body_start, blk.start_line)
+          changed = true
+        end
+        if blk.end_line > end_line then
+          end_line = math.min(body_end, blk.end_line)
+          changed = true
+        end
+      end
+    end
+  end
+
+  -- Trim leading/trailing blank lines inside the balanced range.
+  while start_line < end_line and is_blank_line(lines[start_line]) do
+    start_line = start_line + 1
+  end
+  while end_line > start_line and is_blank_line(lines[end_line]) do
+    end_line = end_line - 1
+  end
+
+  -- Ensure the selected slice actually contains non-comment TeX content.
+  local has_code = false
+  for i = start_line, end_line do
+    if has_code_content(lines[i]) then
+      has_code = true
+      break
+    end
+  end
+  if not has_code then
+    return nil, nil
+  end
+
+  return start_line, end_line
+end
+
 ---Find the smallest enclosing structural LaTeX unit around cursor_line.
 ---@param lines string[]
 ---@param cursor_line integer 1-indexed cursor line.
 ---@param source_file string
 ---@param granularity NuxifierPartialGranularity | nil
+---@param opts NuxifierFindUnitOpts | nil
 ---@return NuxifierPartialSlice | nil
-function M.find_enclosing_unit(lines, cursor_line, source_file, granularity)
+function M.find_enclosing_unit(lines, cursor_line, source_file, granularity, opts)
   if type(lines) ~= "table" or #lines == 0 then
     return nil
   end
@@ -434,17 +862,25 @@ function M.find_enclosing_unit(lines, cursor_line, source_file, granularity)
   end
 
   local resolved_gran = granularity or "auto"
-  if resolved_gran ~= "auto" and resolved_gran ~= "frame" and not SECTION_RANKS[resolved_gran] then
+  if
+    resolved_gran ~= "auto"
+    and resolved_gran ~= "viewport"
+    and resolved_gran ~= "paragraph"
+    and resolved_gran ~= "frame"
+    and not SECTION_RANKS[resolved_gran]
+  then
     return nil
   end
 
-  local doc_start, doc_end = find_document_bounds(lines)
+  local scanned = scan_document_structure(lines, opts)
+  local doc_start = scanned.doc_start
+  local doc_end = scanned.doc_end
   if doc_start then
     -- Cursor inside preamble (or on \begin{document}) falls back cleanly to a full build.
     if target_line <= doc_start then
       return nil
     end
-  elseif has_documentclass(lines) then
+  elseif scanned.has_docclass then
     -- File has \documentclass without \begin{document}: treat entire file as preamble.
     return nil
   end
@@ -459,120 +895,31 @@ function M.find_enclosing_unit(lines, cursor_line, source_file, granularity)
     return nil
   end
 
-  ---@type { kind: "frame", title: string | nil, start_line: integer, end_line: integer }[]
-  local frames = {}
-  ---@type { title: string | nil, start_line: integer }[]
-  local frame_stack = {}
-  ---@type { kind: NuxifierUnitKind, rank: integer, title: string | nil, line: integer }[]
-  local headers = {}
-
-  local in_verbatim = nil
-
-  for lnum = body_start, body_end do
-    local raw = lines[lnum]
-    local line = type(raw) == "string" and raw:gsub("\r$", "") or ""
-
-    if in_verbatim then
-      if line:find("\\end%s*{%s*" .. escape_lua_pattern(in_verbatim) .. "%s*}") then
-        in_verbatim = nil
-      end
-    else
-      local code = strip_verb_spans(strip_tex_comment(line))
-      local pos = 1
-      local len = #code
-      local prev_cmd = nil
-
-      while pos <= len do
-        local s, e = code:find("\\[%a]+", pos)
-        if not s then
-          break
-        end
-        local cmd = code:sub(s + 1, e)
-        pos = e + 1
-
-        if not is_escaped_backslash(code, s) then
-          if cmd == "begin" then
-            local env_name, after_env = parse_braced_arg(code, pos)
-            if env_name then
-              pos = after_env
-              local trimmed_env = vim.trim(env_name)
-              if VERBATIM_ENVS[trimmed_env] then
-                if not code:find("\\end%s*{%s*" .. escape_lua_pattern(trimmed_env) .. "%s*}", pos) then
-                  in_verbatim = trimmed_env
-                end
-                break
-              elseif trimmed_env == "frame" then
-                local p = pos
-                -- Skip Beamer overlay <...> and option [...] specs in any order.
-                for _ = 1, 4 do
-                  local p2 = skip_optional_group(code, p, "<", ">")
-                  p2 = skip_optional_group(code, p2, "[", "]")
-                  if p2 == p then
-                    break
-                  end
-                  p = p2
-                end
-                local title, after_title = parse_braced_arg(code, p)
-                local clean_title = nil
-                if title then
-                  pos = after_title
-                  local trimmed = vim.trim(title)
-                  if trimmed ~= "" then
-                    clean_title = trimmed
-                  end
-                end
-                table.insert(frame_stack, {
-                  title = clean_title,
-                  start_line = lnum,
-                })
-              end
-            end
-          elseif cmd == "end" then
-            local env_name, after_env = parse_braced_arg(code, pos)
-            if env_name then
-              pos = after_env
-              if vim.trim(env_name) == "frame" and #frame_stack > 0 then
-                local open_frame = table.remove(frame_stack)
-                table.insert(frames, {
-                  kind = "frame",
-                  title = open_frame.title,
-                  start_line = open_frame.start_line,
-                  end_line = lnum,
-                })
-              end
-            end
-          elseif cmd == "frametitle" then
-            local p = skip_optional_group(code, pos, "<", ">")
-            p = skip_optional_group(code, p, "[", "]")
-            local title, after_title = parse_braced_arg(code, p)
-            if title then
-              pos = after_title
-              local clean_title = vim.trim(title)
-              if clean_title ~= "" and #frame_stack > 0 then
-                local top = frame_stack[#frame_stack]
-                if not top.title then
-                  top.title = clean_title
-                end
-              end
-            end
-          elseif SECTION_RANKS[cmd] and not DEFINITION_CMDS[prev_cmd] then
-            local matched, title, next_pos = parse_section_heading(lines, lnum, code, pos, body_end)
-            if matched then
-              pos = next_pos
-              table.insert(headers, {
-                kind = cmd,
-                rank = SECTION_RANKS[cmd],
-                title = title,
-                line = lnum,
-              })
-            end
-          end
-        end
-
-        prev_cmd = cmd
-      end
+  if resolved_gran == "paragraph" or resolved_gran == "viewport" then
+    local start_line, end_line =
+      compute_balanced_window(lines, body_start, body_end, target_line, scanned.env_blocks, resolved_gran, opts)
+    if not start_line or not end_line then
+      return nil
     end
+    local slice_lines = {}
+    for i = start_line, end_line do
+      local clean = (lines[i] or ""):gsub("\r$", "")
+      table.insert(slice_lines, clean)
+    end
+    ---@type NuxifierPartialSlice
+    return {
+      kind = resolved_gran,
+      title = nil,
+      start_line = start_line,
+      end_line = end_line,
+      source_file = normalize_abs(source_file),
+      lines = slice_lines,
+      counter_setup_line = build_counter_setup_line(scanned.headers, start_line),
+    }
   end
+
+  local frames = scanned.frames
+  local headers = scanned.headers
 
   -- Build enclosing candidate map keyed by unit kind.
   ---@type table<NuxifierUnitKind, { kind: NuxifierUnitKind, title: string | nil, start_line: integer, end_line: integer }>
@@ -686,14 +1033,26 @@ function M.build_document(preamble_lines, slice, opts)
   local resolved_opts = opts or {}
   local use_nofiles = resolved_opts.use_nofiles ~= false
   local main_aux_path = resolved_opts.main_aux_path
+  local use_endofdump = resolved_opts.use_endofdump == true
+  local uncompressed_pdf = resolved_opts.uncompressed_pdf == true
 
   ---@type string[]
   local out = {}
 
-  -- Emit either plain preamble lines or `%`-padded + tail preamble lines verbatim.
+  if use_endofdump then
+    -- Terminate mylatexformat skip loop before tail lines, \nofiles, and \AtBeginDocument hooks.
+    table.insert(out, "%")
+    table.insert(out, "\\endofdump")
+  end
+
+  -- Emit plain preamble lines, `%`-padded + tail preamble lines, or tail lines after \endofdump.
   for _, line in ipairs(preamble_lines) do
     local clean = type(line) == "string" and (line:gsub("\r$", "")) or ""
     table.insert(out, clean)
+  end
+
+  if uncompressed_pdf then
+    table.insert(out, "\\pdfcompresslevel=0\\pdfobjcompresslevel=0")
   end
 
   if use_nofiles then
@@ -705,6 +1064,10 @@ function M.build_document(preamble_lines, slice, opts)
   end
 
   table.insert(out, "\\begin{document}")
+
+  if type(slice.counter_setup_line) == "string" and slice.counter_setup_line ~= "" then
+    table.insert(out, slice.counter_setup_line)
+  end
 
   local partial_slice_start_line = #out + 1
   for _, line in ipairs(slice.lines) do

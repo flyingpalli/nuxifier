@@ -2,6 +2,7 @@
 
 local compiler = require("nuxifier.compiler")
 local config = require("nuxifier.config")
+local draft_ipc = require("nuxifier.draft_ipc")
 local math_preview = require("nuxifier.math")
 local parser = require("nuxifier.parser")
 local preamble = require("nuxifier.preamble")
@@ -28,6 +29,8 @@ local orig_vim_system = vim.system
 ---@field errors integer
 ---@field warnings integer
 ---@field partial_enabled boolean
+---@field warm_worker_ready boolean
+---@field draft_ipc_active boolean
 ---@field math_preview_active boolean
 
 ---@class NuxifierLiveSession
@@ -95,6 +98,48 @@ local tracked_workspaces = {}
 ---@type table<string, integer>
 local project_last_handled_run = {}
 
+---@type table<integer, { was_unclosed_math: boolean, last_line_count: integer | nil }>
+local buf_insert_state = {}
+
+---@type table<string, uv.uv_timer_t>
+local project_idle_full_timers = {}
+
+---@type table<string, boolean>
+local project_needs_full_refresh = {}
+
+---@param hash string
+local function clear_idle_full_timer(hash)
+  local timer = project_idle_full_timers[hash]
+  if timer then
+    project_idle_full_timers[hash] = nil
+    if not timer:is_closing() then
+      pcall(timer.stop, timer)
+      pcall(timer.close, timer)
+    end
+  end
+end
+
+local function clear_all_idle_full_timers()
+  for h in pairs(project_idle_full_timers) do
+    clear_idle_full_timer(h)
+  end
+  project_needs_full_refresh = {}
+end
+
+---@type table<string, boolean>
+local WORD_BOUNDARY_CHARS = {
+  [" "] = true,
+  ["\t"] = true,
+  ["."] = true,
+  [","] = true,
+  [";"] = true,
+  ["!"] = true,
+  ["?"] = true,
+  ["}"] = true,
+  ["$"] = true,
+  [")"] = true,
+}
+
 local reset_generation = 0
 
 ---Resolve whether partial compilation is enabled for a project (per-project override or config default).
@@ -148,6 +193,8 @@ local function default_status(cfg)
     errors = 0,
     warnings = 0,
     partial_enabled = cfg.partial.enabled,
+    warm_worker_ready = false,
+    draft_ipc_active = draft_ipc.is_enabled(cfg),
     math_preview_active = math_preview.is_enabled(cfg),
   }
 end
@@ -204,6 +251,9 @@ local function apply_compiler_snapshot(project, snap)
   end
   if snap.preamble_poisoned ~= nil then
     st.preamble_poisoned = snap.preamble_poisoned == true
+  end
+  if snap.warm_worker_ready ~= nil then
+    st.warm_worker_ready = snap.warm_worker_ready == true
   end
   if snap.errors ~= nil then
     st.errors = snap.errors
@@ -432,10 +482,13 @@ compiler.set_state_listener(function(project, snap)
     project_pending_forward = {}
     tracked_workspaces = {}
     project_last_handled_run = {}
+    buf_insert_state = {}
+    clear_all_idle_full_timers()
     reset_generation = reset_generation + 1
     synctex.reset()
     template.reset()
     math_preview.shutdown()
+    draft_ipc.reset()
     return
   end
   apply_compiler_snapshot(project, snap)
@@ -456,6 +509,50 @@ local function get_buffer_cursor_line(bufnr)
     end
   end
   return nil
+end
+
+---Resolve the visible 1-indexed top/bottom lines for `bufnr` if displayed in the current window.
+---@param bufnr integer
+---@return integer | nil view_top
+---@return integer | nil view_bottom
+local function get_buffer_view_bounds(bufnr)
+  local cur_win = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_is_valid(cur_win) and vim.api.nvim_win_get_buf(cur_win) == bufnr then
+    local ok_top, top_l = pcall(vim.fn.line, "w0")
+    local ok_bot, bot_l = pcall(vim.fn.line, "w$")
+    return (ok_top and type(top_l) == "number" and top_l >= 1) and top_l or nil,
+      (ok_bot and type(bot_l) == "number" and bot_l >= 1) and bot_l or nil
+  end
+  return nil, nil
+end
+
+---Check whether the most recent Insert-mode edit landed on a word or TeX group boundary.
+---@param bufnr integer
+---@param bstate { was_unclosed_math: boolean, last_line_count: integer | nil }
+---@return boolean
+local function is_word_boundary_edit(bufnr, bstate)
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  local prev_count = bstate.last_line_count
+  bstate.last_line_count = line_count
+  if prev_count ~= nil and line_count > prev_count then
+    return true
+  end
+
+  local win = vim.api.nvim_get_current_win()
+  if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= bufnr then
+    return false
+  end
+  local pos = vim.api.nvim_win_get_cursor(win)
+  local row, col = pos[1], pos[2]
+  if col < 1 then
+    return false
+  end
+  local line = (vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false))[1] or ""
+  if col > #line then
+    return false
+  end
+  local prev_ch = line:sub(col, col)
+  return WORD_BOUNDARY_CHARS[prev_ch] == true
 end
 
 ---Check whether `bufnr` is a TeX buffer by filetype or file extension.
@@ -522,14 +619,18 @@ local function stop_project(hash)
     active_projects[hash] = nil
     pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
     local cur_cfg = config.get()
-    if not cur_cfg.shortcuts.enabled then
-      for b in pairs(session.buffers) do
+    for b in pairs(session.buffers) do
+      buf_insert_state[b] = nil
+      if not cur_cfg.shortcuts.enabled then
         shortcuts.detach(b)
       end
     end
   end
 
   compiler.cancel(hash)
+  draft_ipc.stop(hash)
+  clear_idle_full_timer(hash)
+  project_needs_full_refresh[hash] = nil
 
   -- Intentionally clear viewer-opened state on stop (and advance viewer generation to invalidate
   -- any in-flight is_running callback) so restarting live mode can reopen a viewer that was closed
@@ -580,25 +681,172 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       local cur_cfg = config.get()
-      if
-        ev.event == "TextChangedI"
-        and cur_cfg.math_preview
-        and cur_cfg.math_preview.defer_full_build_on_unclosed
-        and math_preview.has_unclosed_math_at_cursor(ev.buf)
-      then
-        return
+      local bstate = buf_insert_state[ev.buf]
+      if not bstate then
+        bstate = {
+          was_unclosed_math = false,
+          last_line_count = vim.api.nvim_buf_line_count(ev.buf),
+        }
+        buf_insert_state[ev.buf] = bstate
       end
+
+      local in_insert = ev.event == "TextChangedI"
+      local just_closed_math = false
+      local delay_override = nil
+
+      if in_insert then
+        local unclosed = math_preview.has_unclosed_math_at_cursor(ev.buf)
+        if cur_cfg.math_preview and cur_cfg.math_preview.defer_full_build_on_unclosed and unclosed then
+          bstate.was_unclosed_math = true
+          bstate.last_line_count = vim.api.nvim_buf_line_count(ev.buf)
+          return
+        end
+        just_closed_math = (bstate.was_unclosed_math == true) and not unclosed
+        bstate.was_unclosed_math = false
+        if cur_cfg.smart_debounce and is_word_boundary_edit(ev.buf, bstate) then
+          delay_override = cur_cfg.debounce_boundary_ms
+        end
+      else
+        bstate.was_unclosed_math = false
+        bstate.last_line_count = vim.api.nvim_buf_line_count(ev.buf)
+      end
+
+      clear_idle_full_timer(hash)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
+      local snap_now = compiler.get_state(hash)
+      local auto_partial = in_insert
+        and not partial_on
+        and cur_cfg.partial
+        and cur_cfg.partial.auto_in_insert == true
+        and snap_now ~= nil
+        and snap_now.has_completed_full_build == true
+
+      local req_mode = (partial_on or auto_partial) and "partial" or "full"
+      local req_granularity = nil
+      local view_top, view_bottom = nil, nil
+      if auto_partial then
+        req_granularity = cur_cfg.partial.insert_granularity or "viewport"
+        view_top, view_bottom = get_buffer_view_bounds(ev.buf)
+        project_needs_full_refresh[hash] = true
+      elseif req_mode == "full" then
+        project_needs_full_refresh[hash] = nil
+      end
+
       ---@type NuxifierBuildRequest
       local req = {
-        mode = partial_on and "partial" or "full",
+        mode = req_mode,
+        granularity = req_granularity,
+        view_top = view_top,
+        view_bottom = view_bottom,
         rebuild_preamble = false,
         sync_to_root = false,
         bufnr = ev.buf,
         cursor_line = get_buffer_cursor_line(ev.buf),
         trigger = "edit",
+        delay_ms = delay_override,
+        in_insert = in_insert,
       }
-      compiler.schedule(live.project, req)
+      if just_closed_math then
+        compiler.run_now(live.project, req)
+      else
+        compiler.schedule(live.project, req)
+      end
+
+      if in_insert and draft_ipc.is_enabled(cur_cfg) then
+        if math_preview.is_cursor_in_math(ev.buf, "i") then
+          draft_ipc.hide()
+        else
+          draft_ipc.schedule_preview(live.project, ev.buf, cur_cfg)
+        end
+      end
+
+      if auto_partial and cur_cfg.partial and (cur_cfg.partial.full_build_idle_ms or 0) > 0 then
+        local idle_ms = cur_cfg.partial.full_build_idle_ms
+        local idle_timer = vim.uv.new_timer()
+        if idle_timer then
+          project_idle_full_timers[hash] = idle_timer
+          local buf_ref = ev.buf
+          idle_timer:start(idle_ms, 0, function()
+            vim.schedule(function()
+              if project_idle_full_timers[hash] ~= idle_timer then
+                return
+              end
+              clear_idle_full_timer(hash)
+              local live_now = active_projects[hash]
+              if not live_now or not project_needs_full_refresh[hash] then
+                return
+              end
+              local latest_cfg = config.get()
+              if resolve_partial_enabled(hash, latest_cfg) then
+                project_needs_full_refresh[hash] = nil
+                return
+              end
+              project_needs_full_refresh[hash] = nil
+              compiler.schedule(live_now.project, {
+                mode = "full",
+                rebuild_preamble = false,
+                sync_to_root = false,
+                bufnr = vim.api.nvim_buf_is_valid(buf_ref) and buf_ref or nil,
+                cursor_line = vim.api.nvim_buf_is_valid(buf_ref) and get_buffer_cursor_line(buf_ref) or nil,
+                trigger = "edit",
+                in_insert = false,
+              })
+            end)
+          end)
+        end
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("InsertLeave", {
+    group = augroup,
+    buffer = bufnr,
+    desc = "Nuxifier: run deferred full refresh or SyncTeX refresh after Insert mode",
+    callback = function(ev)
+      local live = active_projects[hash]
+      if not live or not vim.api.nvim_buf_is_valid(ev.buf) then
+        return
+      end
+      clear_idle_full_timer(hash)
+      draft_ipc.hide()
+      local cur_cfg = config.get()
+      local partial_on = resolve_partial_enabled(hash, cur_cfg)
+      if project_needs_full_refresh[hash] and not partial_on then
+        project_needs_full_refresh[hash] = nil
+        compiler.schedule(live.project, {
+          mode = "full",
+          rebuild_preamble = false,
+          sync_to_root = false,
+          bufnr = ev.buf,
+          cursor_line = get_buffer_cursor_line(ev.buf),
+          trigger = "edit",
+          in_insert = false,
+        })
+        return
+      end
+      if cur_cfg.synctex and cur_cfg.synctex.enabled and cur_cfg.compiler and cur_cfg.compiler.draft_synctex == "off" then
+        local snap = compiler.get_state(hash)
+        if snap and snap.needs_synctex_refresh and not snap.has_active_run and not snap.pending_req then
+          compiler.schedule(live.project, {
+            mode = partial_on and "partial" or "full",
+            rebuild_preamble = false,
+            sync_to_root = false,
+            bufnr = ev.buf,
+            cursor_line = get_buffer_cursor_line(ev.buf),
+            trigger = "edit",
+            in_insert = false,
+          })
+        end
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufLeave", {
+    group = augroup,
+    buffer = bufnr,
+    desc = "Nuxifier: hide terminal draft preview when leaving buffer",
+    callback = function()
+      draft_ipc.hide()
     end,
   })
 
@@ -611,6 +859,8 @@ local function attach_buffer_to_session(session, bufnr, cfg)
       if not live or not vim.api.nvim_buf_is_valid(ev.buf) then
         return
       end
+      clear_idle_full_timer(hash)
+      project_needs_full_refresh[hash] = nil
       local cur_cfg = config.get()
       live.project.engine = root.detect_engine(live.project.main_tex, nil, cur_cfg)
       local partial_on = resolve_partial_enabled(hash, cur_cfg)
@@ -638,6 +888,7 @@ local function attach_buffer_to_session(session, bufnr, cfg)
         return
       end
       live.buffers[ev.buf] = nil
+      buf_insert_state[ev.buf] = nil
       shortcuts.detach(ev.buf)
       pcall(vim.api.nvim_clear_autocmds, { group = live.augroup, buffer = ev.buf })
 
@@ -679,6 +930,7 @@ local function handle_vim_leave()
 
   compiler.shutdown()
   math_preview.shutdown()
+  draft_ipc.shutdown()
 
   if not cur_cfg.shadow.cleanup_on_exit then
     return
@@ -1664,6 +1916,14 @@ end
 function M.math_preview_toggle(bufnr)
   local enabled = math_preview.toggle(bufnr)
   vim.notify("nuxifier: math preview " .. (enabled and "enabled" or "disabled"), vim.log.levels.INFO)
+  return enabled
+end
+
+---Toggle persistent `latex -ipc` terminal draft paragraph preview on or off.
+---@return boolean enabled
+function M.toggle_draft_preview()
+  local enabled = draft_ipc.toggle()
+  vim.notify("nuxifier: draft preview " .. (enabled and "enabled" or "disabled"), vim.log.levels.INFO)
   return enabled
 end
 
